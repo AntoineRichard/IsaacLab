@@ -17,16 +17,15 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
-from packaging import version
 
 from pxr import Sdf, Usd, UsdGeom, UsdLux
 
 from isaaclab.app.settings_manager import get_settings_manager
 from isaaclab.renderers import BaseRenderer, RenderBufferKind, RenderBufferSpec
+from isaaclab.renderers._rtx_renderer_cfg import _resolve_rtx_render_mode
 from isaaclab.renderers.camera_render_spec import CameraRenderSpec
 from isaaclab.sim import SimulationContext
 from isaaclab.sim.utils import enable_extension
-from isaaclab.utils.version import get_isaac_sim_version
 from isaaclab.utils.warp.kernels import reshape_tiled_image
 from isaaclab.utils.warp.warp_math import clamp_depth_to_inf_wp, replace_inf_depth_wp
 
@@ -42,20 +41,17 @@ from .visual_material import FabricVisualMaterialWriter
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from isaaclab_ppisp import PpispPipeline
-
     from omni.replicator.core.scripts.utils.viewport_manager import HydraTexture
 
     from isaaclab.sensors.camera.camera_data import CameraData
     from isaaclab.utils.warp import ProxyArray
 
-from .isaac_rtx_renderer_cfg import SIMPLE_SHADING_MODES, IsaacRtxRendererCfg
+from .isaac_rtx_renderer_cfg import SIMPLE_SHADING_MODES, IsaacRtxRendererCfg, RtxRenderMode
 
 # RTX simple-shading constants.
 #
 # Simple shading requires Kit's RTX "Minimal" render mode. Its shading level is
 # selected by an integer:
-#   0 = No Rendering (black output; only other AOVs are produced)
 #   1 = Constant Diffuse (single constant color for all surfaces)
 #   2 = Texture Diffuse  (diffuse shading using texture colors)
 #   3 = Diffuse/Glossy/Emission (full material shading)
@@ -69,7 +65,6 @@ SIMPLE_SHADING_AOV = "SimpleShadingSD"
 # the Kit viewport — on their configured render mode.
 RTX_RENDER_MODE_ATTR = "omni:rtx:rendermode"
 RTX_MINIMAL_MODE_ATTR = "omni:rtx:minimal:mode"
-RTX_MINIMAL_RENDER_MODE = "Minimal"
 
 _CAMERA_INTRINSIC_ATTRIBUTES = (
     "focalLength",
@@ -121,12 +116,6 @@ class IsaacRtxRenderData:
     intrinsic_selection: Any = None
     intrinsic_row_attribute: str = ""
     intrinsic_stage: Any = None
-    ppisp_pipeline: PpispPipeline | None = None
-    """Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set."""
-    _hdr_scratch_wp: wp.array | None = None
-    """Internal HDR scratch buffer allocated when the user did not request
-    ``"rgb_hdr"`` in ``data_types`` but the PPISP pipeline still needs
-    somewhere to receive the HDR AOV before LDR conversion."""
 
     def __post_init__(self):
         """Compile the stage-bound calibration columns owned by this render product."""
@@ -198,20 +187,11 @@ class IsaacRtxRenderer(BaseRenderer):
     def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
         """Publish the per-output Replicator layout this RTX backend writes.
 
-        ``ALBEDO`` and the three ``SIMPLE_SHADING_*`` outputs require Isaac Sim 6.0+
-        and are omitted on older versions. The three segmentation outputs report
+        The three segmentation outputs report
         ``RenderBufferSpec(4, uint8)`` when the matching ``self.cfg.colorize_*`` flag is
         set, otherwise ``RenderBufferSpec(1, int32)``.
         """
-        sim_major = get_isaac_sim_version().major
-
-        specs = self.cfg.supported_output_types()
-        if sim_major < 6:
-            specs.pop(RenderBufferKind.ALBEDO)
-            for shading_type in SIMPLE_SHADING_MODES:
-                specs.pop(RenderBufferKind(shading_type))
-
-        return specs
+        return self.cfg.supported_output_types()
 
     def prepare_stage(self, stage: Usd.Stage, num_envs: int) -> None:
         """Author per-env ``omni:scenePartition`` attributes for RTX cull-by-env rendering.
@@ -272,45 +252,18 @@ class IsaacRtxRenderer(BaseRenderer):
         from isaaclab.sim.utils.stage import get_current_stage
 
         settings = get_settings_manager()
-        isaac_sim_version = get_isaac_sim_version()
 
-        simple_shading_mode = None
-        needs_color_render = False
-        if isaac_sim_version.major >= 6:
-            simple_shading_mode = self._resolve_simple_shading_mode(spec)
-            needs_color_render = any(
-                data_type in spec.cfg.data_types for data_type in ("rgb", "rgba", str(RenderBufferKind.RGB_HDR))
-            )
-            has_gui = settings.get("/isaaclab/has_gui")
-            if simple_shading_mode is None and (not needs_color_render or has_gui):
-                settings.set("/rtx/sdg/force/disableColorRender", not needs_color_render and not has_gui)
-        else:
-            unsupported = []
-            if "albedo" in spec.cfg.data_types:
-                unsupported.append("albedo")
-            unsupported.extend(dt for dt in spec.cfg.data_types if dt in SIMPLE_SHADING_MODES)
-            if unsupported:
-                raise ValueError(
-                    "Isaac RTX renderer does not support the following requested data types in"
-                    " Isaac Sim versions before 6.0:"
-                    f" {unsupported}."
-                )
+        data_types = list(spec.cfg.data_types)
+        if spec.cfg.isp_cfg is not None and "rgb_hdr" not in data_types:
+            data_types.append("rgb_hdr")
+        render_mode, shading_mode = _resolve_rtx_render_mode(spec.cfg.render_settings, data_types)
+        has_simple_shading = any(dt in SIMPLE_SHADING_MODES for dt in data_types)
+        needs_color_render = any(dt in data_types for dt in ("rgb", "rgba", "rgb_hdr"))
+        has_gui = settings.get("/isaaclab/has_gui")
+        if render_mode != RtxRenderMode.MINIMAL and (not needs_color_render or has_gui):
+            settings.set("/rtx/sdg/force/disableColorRender", not needs_color_render and not has_gui)
 
-        # HACK: Isaac Sim 4.5 has a bug in Camera that breaks segmentation
-        # outputs for instanceable assets. Disable instancing as a workaround.
         stage = get_current_stage()
-        if isaac_sim_version == version.parse("4.5") and (
-            "semantic_segmentation" in spec.cfg.data_types or "instance_segmentation" in spec.cfg.data_types
-        ):
-            logger.warning(
-                "Isaac Sim 4.5 introduced a bug in Camera when outputting instance and semantic"
-                " segmentation outputs for instanceable assets. As a workaround, the instanceable flag on assets"
-                " will be disabled in the current workflow and may lead to longer load times and increased memory"
-                " usage."
-            )
-            with Sdf.ChangeBlock():
-                for prim in stage.Traverse():
-                    prim.SetInstanceable(False)
 
         # Get camera prim paths from sensor view
         cam_prim_paths = list(spec.camera_prim_paths)
@@ -319,9 +272,8 @@ class IsaacRtxRenderer(BaseRenderer):
             if not cam_prim.IsA(UsdGeom.Camera):
                 raise RuntimeError(f"Prim at path '{cam_prim_path}' is not a Camera.")
 
-        needs_hdr_color = str(RenderBufferKind.RGB_HDR) in spec.cfg.data_types or (
-            spec.cfg.isp_cfg is not None and any(data_type in ("rgb", "rgba") for data_type in spec.cfg.data_types)
-        )
+        # HDR consumers such as PPISP need Gaussian splats tonemapped with the rest of the frame.
+        needs_hdr_color = str(RenderBufferKind.RGB_HDR) in spec.cfg.data_types
         if needs_hdr_color:
             # Isaac Sim 6.2 reads this legacy setting instead of the render-product attribute authored below.
             # OMPE-117939 tracks deprecation of the Gaussian skip-tonemapping setting.
@@ -362,7 +314,7 @@ class IsaacRtxRenderer(BaseRenderer):
         )
 
         # Register simple shading if needed
-        if simple_shading_mode is not None:
+        if has_simple_shading:
             rep.AnnotatorRegistry.register_annotator_from_aov(
                 aov=SIMPLE_SHADING_AOV, output_data_type=np.uint8, output_channels=4
             )
@@ -376,19 +328,11 @@ class IsaacRtxRenderer(BaseRenderer):
         annotators = {}
         for annotator_type in spec.cfg.data_types:
             if annotator_type == "rgba" or annotator_type == "rgb":
-                if spec.cfg.isp_cfg is not None:
-                    if str(RenderBufferKind.RGB_HDR) not in annotators:
-                        annotator = rep.AnnotatorRegistry.get_annotator(
-                            "HdrColor", device=spec.device, do_array_copy=False
-                        )
-                        annotators[str(RenderBufferKind.RGB_HDR)] = annotator
-                else:
-                    annotator = rep.AnnotatorRegistry.get_annotator("rgb", device=spec.device, do_array_copy=False)
-                    annotators["rgba"] = annotator
+                annotator = rep.AnnotatorRegistry.get_annotator("rgb", device=spec.device, do_array_copy=False)
+                annotators["rgba"] = annotator
             elif annotator_type == str(RenderBufferKind.RGB_HDR):
-                if str(RenderBufferKind.RGB_HDR) not in annotators:
-                    annotator = rep.AnnotatorRegistry.get_annotator("HdrColor", device=spec.device, do_array_copy=False)
-                    annotators[str(RenderBufferKind.RGB_HDR)] = annotator
+                annotator = rep.AnnotatorRegistry.get_annotator("HdrColor", device=spec.device, do_array_copy=False)
+                annotators[str(RenderBufferKind.RGB_HDR)] = annotator
             elif annotator_type == "albedo":
                 # TODO: this is a temporary solution because replicator has not exposed the annotator yet
                 # once it's exposed, we can remove this
@@ -446,107 +390,35 @@ class IsaacRtxRenderer(BaseRenderer):
                 "omni:rtx:gaussian:skipTonemapping:enabled", Sdf.ValueTypeNames.Bool
             ).Set(False)
 
-        # Annotator attachment may resynchronize process-wide RTX settings onto the product.
-        if simple_shading_mode is not None:
-            self._apply_simple_shading_settings(
-                stage,
-                rp.path,
-                simple_shading_mode,
-                enable_minimal_render_mode=not needs_color_render,
-            )
+        # Annotator attachment may resynchronize global settings; author per-product overrides last.
+        self._apply_render_mode_settings(stage, rp.path, render_mode, shading_mode, spec.cfg.render_settings)
 
-        ppisp_pipeline = None
-        if spec.cfg.isp_cfg is not None:
-            from isaaclab_ppisp import PpispPipeline
+        return IsaacRtxRenderData(annotators=annotators, render_product=rp, spec=spec)
 
-            ppisp_pipeline = PpispPipeline(spec.cfg.isp_cfg)
-
-        return IsaacRtxRenderData(
-            annotators=annotators,
-            render_product=rp,
-            spec=spec,
-            ppisp_pipeline=ppisp_pipeline,
-        )
-
-    def _apply_simple_shading_settings(
+    def _apply_render_mode_settings(
         self,
         stage: Usd.Stage,
         render_product_path: str,
+        render_mode: str,
         shading_mode: int,
-        *,
-        enable_minimal_render_mode: bool,
+        render_settings: dict[str, tuple[str, Any]],
     ) -> None:
-        """Configure one render product for the requested simple-shading level.
-
-        Simple shading only becomes cheaper than a full render when the render product's render
-        mode is Minimal. Selecting a shading level while the product stays in
-        ``RealTimePathTracing`` still pays for the path-tracing pipeline on every frame.
-
-        The shading level is always authored per render product. Minimal render mode is enabled
-        only when the product has no regular color output, preserving existing ``rgb``, ``rgba``,
-        and ``rgb_hdr`` behavior for mixed requests. These values are not written through their
-        process-wide carb settings, so color cameras, the Kit viewport, and
-        :func:`~isaaclab_isaacsim.renderers.isaac_rtx_renderer_utils.apply_isaac_rtx_determinism_settings`
-        keep path tracing, and so cameras requesting different shading levels do not overwrite
-        each other.
-
-        Args:
-            stage: Stage owning the render product.
-            render_product_path: Prim path of the render product to configure.
-            shading_mode: Minimal shading level, one of the values in :data:`SIMPLE_SHADING_MODES`.
-            enable_minimal_render_mode: Whether to switch the render product to RTX Minimal mode.
-        """
+        """Author execution and shading settings without changing other cameras or the viewport."""
         rp_prim = stage.GetPrimAtPath(render_product_path)
-        if rp_prim is None or not rp_prim.IsValid():
-            logger.warning(
-                "create_render_data: render product prim at '%s' not found; simple-shading settings will not be"
-                " applied and output may use default shading at full cost.",
-                render_product_path,
-            )
-            return
+        if not rp_prim or not rp_prim.IsValid():
+            raise RuntimeError(f"Cannot apply RTX render_mode: render product {render_product_path!r} is missing.")
         with Usd.EditContext(stage, stage.GetSessionLayer()):
             with Sdf.ChangeBlock():
-                if enable_minimal_render_mode:
-                    rp_prim.CreateAttribute(RTX_RENDER_MODE_ATTR, Sdf.ValueTypeNames.Token).Set(RTX_MINIMAL_RENDER_MODE)
+                for name, (type_name, value) in render_settings.items():
+                    if name not in (RTX_RENDER_MODE_ATTR, RTX_MINIMAL_MODE_ATTR):
+                        rp_prim.CreateAttribute(name, getattr(Sdf.ValueTypeNames, type_name)).Set(value)
+                rp_prim.CreateAttribute(RTX_RENDER_MODE_ATTR, Sdf.ValueTypeNames.Token).Set(render_mode)
                 rp_prim.CreateAttribute(RTX_MINIMAL_MODE_ATTR, Sdf.ValueTypeNames.Int).Set(shading_mode)
-
-    def _resolve_simple_shading_mode(self, spec: CameraRenderSpec) -> int | None:
-        """Resolve the requested simple shading mode from data types."""
-        requested = [dt for dt in spec.cfg.data_types if dt in SIMPLE_SHADING_MODES]
-        if not requested:
-            return None
-        if len(requested) > 1:
-            logger.warning(
-                "Multiple simple shading modes requested (%s). Using '%s' only.",
-                requested,
-                requested[0],
-            )
-        return SIMPLE_SHADING_MODES[requested[0]]
 
     def set_outputs(self, render_data: IsaacRtxRenderData, output_data: dict[str, ProxyArray]):
         """Store reference to output buffers for writing during render.
         See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.set_outputs`."""
-        if render_data.ppisp_pipeline is not None and str(RenderBufferKind.RGBA) not in output_data:
-            raise ValueError(
-                "Isaac RTX renderer ISP requires 'rgba' (or 'rgb', which aliases into rgba) as the"
-                " LDR output destination, but neither was provided. Add 'rgb' or 'rgba' to"
-                " Camera.cfg.data_types when isp_cfg is set."
-            )
         render_data.output_data = output_data
-        # Allocate an internal HDR scratch buffer when PPISP is composed but
-        # the user did not request the raw HDR AOV in ``data_types`` — the
-        # PPISP kernel still needs somewhere to receive the HDR annotator
-        # output before LDR conversion.
-        if render_data.ppisp_pipeline is not None and str(RenderBufferKind.RGB_HDR) not in output_data:
-            spec = render_data.spec
-            assert spec is not None
-            hdr_spec = self.supported_output_types()[RenderBufferKind.RGB_HDR]
-            assert hdr_spec.dtype is wp.float32
-            render_data._hdr_scratch_wp = wp.zeros(
-                (spec.num_instances, spec.cfg.height, spec.cfg.width, hdr_spec.channels),
-                dtype=wp.float32,
-                device=spec.device,
-            )
 
     def update_transforms(self) -> None:
         """Update shared Fabric transforms and propagate the visual hierarchy."""
@@ -634,11 +506,7 @@ class IsaacRtxRenderer(BaseRenderer):
 
             # The RTX annotator may return an empty frame while its render product is warming up.
             # Clear the destination so callers do not observe stale data, then wait for the next frame.
-            if data_type == str(RenderBufferKind.RGB_HDR) and data_type not in output_data:
-                assert render_data._hdr_scratch_wp is not None
-                buf_wp = render_data._hdr_scratch_wp
-            else:
-                buf_wp = output_data[data_type].warp
+            buf_wp = output_data[data_type].warp
             if tiled_data_buffer.size == 0:
                 buf_wp.zero_()
                 continue
@@ -720,14 +588,6 @@ class IsaacRtxRenderer(BaseRenderer):
                 replacement = 0.0 if self.cfg.depth_clipping_behavior == "zero" else cfg.spawn.clipping_range[1]
                 replace_inf_depth_wp(buf_wp, replacement, device=device)
 
-        # Post-render PPISP: HDR scene-linear → LDR RGBA. The camera enforces
-        # that ``rgba`` (or ``rgb`` aliasing into it) is present when an ISP is
-        # configured, so writing to ``output_data["rgba"]`` is safe.
-        if render_data.ppisp_pipeline is not None:
-            hdr_proxy = output_data.get(str(RenderBufferKind.RGB_HDR))
-            hdr_source = hdr_proxy.warp if hdr_proxy is not None else render_data._hdr_scratch_wp
-            render_data.ppisp_pipeline.apply(hdr_source, output_data[str(RenderBufferKind.RGBA)].warp)
-
     def read_output(self, render_data: IsaacRtxRenderData, camera_data: CameraData) -> None:
         """Populate per-output metadata collected during render(). Pixel data already written in render().
 
@@ -766,5 +626,3 @@ class IsaacRtxRenderer(BaseRenderer):
         render_data.output_data = None
         render_data.spec = None
         render_data.renderer_info.clear()
-        render_data.ppisp_pipeline = None
-        render_data._hdr_scratch_wp = None
