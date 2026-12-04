@@ -282,6 +282,12 @@ OVERRIDES = {
         fixed_physics_backend="newton_coupler",
         visualizers=(None, "newton", "kit"),
     ),
+    "examples/demos/christmas_snow_angel.py": ScriptOverride(
+        args=("--voxel-size", "0.06", "--max-steps", "4"),
+        skip_reason="requires external Agile One S USD asset (--robot-usd / AGILE_ONE_USD)",
+        fixed_physics_backend="newton_coupler",
+        visualizers=(None, "newton", "kit"),
+    ),
     "scripts/tutorials/01_assets/run_conveyor_suction.py": ScriptOverride(
         args=("--viz", "none"),
         run_to_completion=True,

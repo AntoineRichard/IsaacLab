@@ -271,7 +271,9 @@ def choreography_status(sim_time_s: float, cfg: ChoreographyCfg) -> Choreography
 
     t_hold = t_sweep - cfg.sweep_duration_s
     progress = min(1.0, t_hold / cfg.hold_s) if cfg.hold_s > 0.0 else 1.0
-    return ChoreographyStatus(phase="hold", cycle_index=cfg.sweep_cycles, cycle_count=cfg.sweep_cycles, progress=progress)
+    return ChoreographyStatus(
+        phase="hold", cycle_index=cfg.sweep_cycles, cycle_count=cfg.sweep_cycles, progress=progress
+    )
 
 
 def snow_angel_joint_targets(sim_time_s: float, cfg: ChoreographyCfg) -> dict[str, float]:
@@ -394,9 +396,7 @@ def resolve_adaptive_mpm_mode(
     if available:
         return True
     if require_flag:
-        raise RuntimeError(
-            f"Adaptive MPM was required (--require-adaptive-mpm) but is unavailable: {reason}"
-        )
+        raise RuntimeError(f"Adaptive MPM was required (--require-adaptive-mpm) but is unavailable: {reason}")
     logger.warning(
         "Adaptive MPM is unavailable (%s); falling back to standard bounded sparse SolverImplicitMPM.",
         reason,
@@ -1109,7 +1109,6 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
 
 def _apply_robot_targets(robot: Any, target_map: dict[str, float], joint_lookup: dict[str, int]) -> None:
     """Write joint position targets from ``target_map`` onto ``robot``."""
-    import torch
 
     default_pos = robot.data.default_joint_pos.torch.clone()
     for name, val in target_map.items():
@@ -1159,11 +1158,7 @@ def _register_ui_controls(
             if stats.adaptive_enabled:
                 active = stats.awake + stats.support
                 pct = 100.0 * active / max(1, stats.total)
-                cap_str = (
-                    f" | cap {stats.working_set_capacity:,}"
-                    if stats.working_set_capacity is not None
-                    else ""
-                )
+                cap_str = f" | cap {stats.working_set_capacity:,}" if stats.working_set_capacity is not None else ""
                 imgui.text(f"Active snow: {active:,} / {stats.total:,} ({pct:.1f}%){cap_str}")
                 imgui.text(f"Sleeping snow: {stats.sleeping:,}")
             else:

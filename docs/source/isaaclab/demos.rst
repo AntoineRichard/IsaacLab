@@ -138,6 +138,18 @@ No source checkout is required.
               alt="Rizon and Sharpa hand scooping coffee beside a filled cup" loading="lazy">
          <span>Rizon–Sharpa Coffee</span>
        </button>
+       <button type="button" class="demo-card" aria-pressed="false"
+               data-demo-name="Christmas Snow Angel" data-demo-id="christmas-snow-angel"
+               data-demo-physics="newton_coupler" data-demo-fixed-physics="true"
+               data-demo-visualizers="newton,kit"
+               data-demo-visualizers-newton-coupler="newton_rtx,newton,kit"
+               data-demo-extras="ovrtx"
+               data-demo-args="--device cuda:0"
+               data-demo-description="Lie supine in coupled Newton MPM snow and carve a snow angel with an Agile One S humanoid.">
+         <img src="../../_static/demos/christmas_snow_angel.jpg"
+              alt="Agile One S humanoid carving a snow angel in MPM snow with IL3 and NVIDIA logos" loading="lazy">
+         <span>Christmas Snow Angel</span>
+       </button>
      </div>
        <aside class="admonition hint demo-command-note" data-demo-note="h1-locomotion" hidden>
          <p class="admonition-title">H1 locomotion</p>
@@ -153,6 +165,13 @@ No source checkout is required.
        <p class="admonition-title">Coffee assets</p>
        <p>Coffee props and the licensed Rizon/Sharpa robot bundle load from the Isaac Lab asset library.
          See the demo README for asset-root overrides.</p>
+     </aside>
+     <aside class="admonition hint demo-command-note" data-demo-note="christmas-snow-angel" hidden>
+       <p class="admonition-title">Christmas Snow Angel</p>
+       <p>Requires the Agile One S USD asset (pass <code>--robot-usd</code> or set <code>AGILE_ONE_USD</code>).
+         Press <kbd>R</kbd> or click <strong>Reset Snow Angel</strong> in the Newton viewer sidebar to restore fresh snow
+         and replay the sweep live. GPU particle sleeping and working-set compaction activate automatically when
+         Newton PR #5217 and Warp PR #2270 are installed, falling back to standard sparse MPM otherwise.</p>
      </aside>
    </div>
 

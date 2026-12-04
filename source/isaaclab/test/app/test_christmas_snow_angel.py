@@ -8,9 +8,9 @@
 from __future__ import annotations
 
 import importlib.util
-import sys
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -185,12 +185,8 @@ def test_resolve_robot_asset_path_missing_raises(tmp_path: Path, monkeypatch):
 def test_adaptive_mpm_mode_detection_and_fallback(caplog):
     """Adaptive MPM auto-enables when available, warns & falls back when absent, and enforces strict mode."""
     demo = _load_demo_module()
-    assert demo.resolve_adaptive_mpm_mode(
-        available=True, disable_flag=False, require_flag=False, reason=""
-    ) is True
-    assert demo.resolve_adaptive_mpm_mode(
-        available=True, disable_flag=True, require_flag=False, reason=""
-    ) is False
+    assert demo.resolve_adaptive_mpm_mode(available=True, disable_flag=False, require_flag=False, reason="") is True
+    assert demo.resolve_adaptive_mpm_mode(available=True, disable_flag=True, require_flag=False, reason="") is False
 
     with caplog.at_level("WARNING"):
         enabled = demo.resolve_adaptive_mpm_mode(
