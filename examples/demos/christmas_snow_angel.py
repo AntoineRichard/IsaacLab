@@ -11,14 +11,14 @@ MPM APIs (GPU particle sleeping and bounded particle working sets) are present,
 undisturbed snow sleeps on GPU while retaining its full state and constitutive
 history so the carved snow-angel imprint stays permanent. On stock pinned
 Newton/Warp, the demo automatically falls back to standard bounded sparse MPM
-unless ``--require-adaptive-mpm`` is set.
+unless ``--require_adaptive_mpm`` is set.
 
 Press ``R`` or click **Reset Snow Angel** in the Newton viewer sidebar to
 restore a pristine snow bed and replay the full choreography live.
 
 .. code-block:: bash
 
-    uv run isaaclab demo christmas-snow-angel --robot-usd /path/to/hands_wuji.usda --visualizer newton_rtx
+    uv run isaaclab demo christmas-snow-angel --robot_usd /path/to/hands_wuji.usda --visualizer newton_rtx
 """
 
 from __future__ import annotations
@@ -29,18 +29,24 @@ import logging
 import math
 import os
 import re
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import warp as wp
+
+from isaaclab.sim.spawners import SpawnerCfg
+from isaaclab.utils import configclass
+
+# Inference-only demo: disable Warp backward codegen before any Newton kernel module imports.
+# This also avoids CUDA 13.1 NVRTC LLVM verifier rejections on unused FEM backward kernels.
+wp.config.enable_backward = False
 
 logger = logging.getLogger("isaaclab.examples.demos.christmas_snow_angel")
 
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets" / "christmas_snow_angel"
-LOGOS_NPZ_PATH = ASSETS_DIR / "logos.npz"
-LOGOS_META_PATH = ASSETS_DIR / "logos.json"
 
 DEFAULT_ROBOT_CANDIDATES: tuple[Path, ...] = (
     Path.home() / "orn_assets" / "agile_usd_smooth" / "hands_wuji" / "hands_wuji.usda",
@@ -64,12 +70,12 @@ SNOW_COLOR = (0.93, 0.96, 1.00)
 # Snow rheology: compressible cohesive snow that carves cleanly and holds crisp imprints.
 SNOW_DENSITY = 320.0
 
-# Supine orientation (w, x, y, z): Ry(-pi/2) rotates standing +X (face) -> +Z (up) and +Z (head) -> -X.
+# Supine orientation (x, y, z, w): Ry(-pi/2) rotates standing +X (face) -> +Z (up) and +Z (head) -> -X.
 SUPINE_ROOT_ROT: tuple[float, float, float, float] = (
-    math.sqrt(0.5),
     0.0,
     -math.sqrt(0.5),
     0.0,
+    math.sqrt(0.5),
 )
 
 # Verified joint limits (rad) from Agile One S (hands_wuji.urdf).
@@ -136,23 +142,6 @@ CAMERA_TARGET = (-0.16, 0.0, 0.08)
 _OVERFLOW_RE = re.compile(r"requires\s+(\d+)\s+slots")
 
 
-@dataclass
-class LogoMeshCfg:
-    """Configuration for spawning one visual-only 3D logo mesh on a USD stage."""
-
-    part_name: str
-    scale: float = 12.0
-    asset_dir: Path = ASSETS_DIR
-    func: Callable[..., Any] | None = None
-    copy_from_source: bool = False
-    visible: bool = True
-    semantic_tags: list[tuple[str, str]] | None = None
-
-    def __post_init__(self) -> None:
-        if self.func is None:
-            self.func = spawn_logo_mesh
-
-
 def load_logo_meshes(asset_dir: Path = ASSETS_DIR) -> dict[str, dict[str, Any]]:
     """Load watertight 3D logo meshes and visual material metadata."""
     asset_dir = Path(asset_dir)
@@ -198,8 +187,11 @@ def spawn_logo_mesh(
     if translation is not None:
         xform.AddTranslateOp().Set(Gf.Vec3d(*map(float, translation)))
     if orientation is not None:
-        w, x, y, z = (float(v) for v in orientation)
+        # Isaac Lab 3.0 passes orientations in (x, y, z, w) order; Gf.Quatf takes (w, Vec3f(x, y, z)).
+        x, y, z, w = (float(v) for v in orientation)
         xform.AddOrientOp().Set(Gf.Quatf(w, Gf.Vec3f(x, y, z)))
+    if not cfg.visible:
+        UsdGeom.Imageable(xform).MakeInvisible()
 
     mesh_prim = UsdGeom.Mesh.Define(stage, f"{prim_path}/geometry")
     mesh_prim.CreatePointsAttr(Vt.Vec3fArray([Gf.Vec3f(*map(float, v)) for v in verts]))
@@ -219,6 +211,17 @@ def spawn_logo_mesh(
     UsdShade.MaterialBindingAPI.Apply(mesh_prim.GetPrim()).Bind(mat)
 
     return xform.GetPrim()
+
+
+@configclass
+class LogoMeshCfg(SpawnerCfg):
+    """Configuration for spawning one visual-only 3D logo mesh on a USD stage."""
+
+    func: Any = spawn_logo_mesh
+    part_name: str = "IL3"
+    scale: float = 12.0
+    asset_dir: Path = ASSETS_DIR
+    copy_from_source: bool = False
 
 
 @dataclass(frozen=True)
@@ -311,9 +314,9 @@ def resolve_robot_asset_path(
     """Resolve the Agile One S USD or URDF asset path, raising an actionable error if absent."""
     explicit: list[tuple[str, str]] = []
     if robot_usd:
-        explicit.append(("--robot-usd", robot_usd))
+        explicit.append(("--robot_usd", robot_usd))
     if robot_urdf:
-        explicit.append(("--robot-urdf", robot_urdf))
+        explicit.append(("--robot_urdf", robot_urdf))
 
     for flag, raw in explicit:
         candidate = Path(raw).expanduser().resolve()
@@ -321,7 +324,7 @@ def resolve_robot_asset_path(
             return candidate
         raise FileNotFoundError(
             f"Agile One S asset passed via {flag} does not exist: {candidate}. "
-            "Provide an existing path with --robot-usd / --robot-urdf or set AGILE_ONE_USD."
+            "Provide an existing path with --robot_usd / --robot_urdf or set AGILE_ONE_USD."
         )
 
     for env_key in ("AGILE_ONE_USD", "AGILE_ONE_URDF"):
@@ -332,7 +335,7 @@ def resolve_robot_asset_path(
                 return candidate
             raise FileNotFoundError(
                 f"Agile One S asset in {env_key} does not exist: {candidate}. "
-                "Update the environment variable or pass --robot-usd / --robot-urdf."
+                "Update the environment variable or pass --robot_usd / --robot_urdf."
             )
 
     for candidate in default_candidates:
@@ -342,22 +345,25 @@ def resolve_robot_asset_path(
 
     raise FileNotFoundError(
         "Could not locate the Agile One S robot asset (hands_wuji.usda or hands_wuji.urdf). "
-        "Pass --robot-usd /path/to/hands_wuji.usda (or --robot-urdf) or set the AGILE_ONE_USD environment variable."
+        "Pass --robot_usd /path/to/hands_wuji.usda (or --robot_urdf) or set the AGILE_ONE_USD environment variable."
     )
 
 
-def probe_adaptive_mpm_support(device: str) -> tuple[bool, str]:
-    """Check whether the active Newton + Warp stack supports adaptive MPM sleeping & working sets."""
+def probe_adaptive_mpm_support(device: str, *, check_runtime: bool = False) -> tuple[bool, str]:
+    """Check whether the active Newton + Warp stack supports adaptive MPM sleeping & working sets.
+
+    Args:
+        device: Target simulation device string (e.g. ``"cuda:0"``).
+        check_runtime: When ``True``, also verify initialized Warp CUDA conditional-graph and mempool
+            support. Leave ``False`` before ``launch_simulation`` to avoid calling ``wp.init()`` early.
+    """
     if not str(device).startswith("cuda"):
         return False, "adaptive MPM requires a CUDA device"
 
     try:
-        import warp as wp
-
-        wp.config.enable_backward = False
         from newton.solvers import SolverImplicitMPM
     except Exception as exc:  # pragma: no cover - defensive import guard
-        return False, f"failed to import Newton/Warp adaptive MPM APIs ({exc})"
+        return False, f"failed to import Newton adaptive MPM APIs ({exc})"
 
     missing = [
         attr
@@ -370,13 +376,14 @@ def probe_adaptive_mpm_support(device: str) -> tuple[bool, str]:
     if not hasattr(SolverImplicitMPM.Config, "reuse_grid_topology"):
         return False, "SolverImplicitMPM.Config is missing reuse_grid_topology"
 
-    wp.config.enable_backward = False
-    wp.init()
-    if not hasattr(wp, "is_conditional_graph_supported") or not wp.is_conditional_graph_supported():
-        return False, "Warp conditional CUDA graph support is unavailable (Warp PR #2270 + CUDA >= 12.4 required)"
+    if not hasattr(wp, "is_conditional_graph_supported"):
+        return False, "Warp conditional CUDA graph API is unavailable (Warp PR #2270 required)"
 
-    if not wp.is_mempool_enabled(device):
-        return False, f"Warp CUDA mempool is disabled on {device}"
+    if check_runtime:
+        if not wp.is_conditional_graph_supported():
+            return False, "Warp conditional CUDA graph support is unavailable (CUDA >= 12.4 required)"
+        if not wp.is_mempool_enabled(device):
+            return False, f"Warp CUDA mempool is disabled on {device}"
 
     return True, ""
 
@@ -390,13 +397,13 @@ def resolve_adaptive_mpm_mode(
 ) -> bool:
     """Resolve whether adaptive MPM should be enabled given availability and CLI flags."""
     if disable_flag and require_flag:
-        raise ValueError("--no-adaptive-mpm and --require-adaptive-mpm cannot both be set.")
+        raise ValueError("--no_adaptive_mpm and --require_adaptive_mpm cannot both be set.")
     if disable_flag:
         return False
     if available:
         return True
     if require_flag:
-        raise RuntimeError(f"Adaptive MPM was required (--require-adaptive-mpm) but is unavailable: {reason}")
+        raise RuntimeError(f"Adaptive MPM was required (--require_adaptive_mpm) but is unavailable: {reason}")
     logger.warning(
         "Adaptive MPM is unavailable (%s); falling back to standard bounded sparse SolverImplicitMPM.",
         reason,
@@ -438,8 +445,6 @@ class AdaptiveMPMController:
         collider_lookahead: float = 0.12,
         page_size: int = 0,
         entry_name: str = SNOW_ENTRY,
-        reset_solver_fn: Callable[[Any], None] | None = None,
-        clone_array_fn: Callable[[Any], Any] | None = None,
     ) -> None:
         self._backend = backend
         self._solver = mpm_solver
@@ -452,8 +457,6 @@ class AdaptiveMPMController:
         self._stress_threshold = float(stress_threshold)
         self._collider_lookahead = float(collider_lookahead)
         self._page_size = int(page_size)
-        self._reset_solver_fn = reset_solver_fn
-        self._clone_array_fn = clone_array_fn
 
         self._initial_particle_q: Any | None = None
         self.working_set_tightened: bool = False
@@ -464,16 +467,9 @@ class AdaptiveMPMController:
         return self._adaptive_enabled
 
     def _clone_array(self, arr: Any) -> Any:
-        if self._clone_array_fn is not None:
-            return self._clone_array_fn(arr)
-        import warp as wp
-
         return wp.clone(arr)
 
     def _reset_solver_history(self) -> None:
-        if self._reset_solver_fn is not None:
-            self._reset_solver_fn(self._backend)
-            return
         from isaaclab_newton.physics.mpm_solver import reset_mpm_solver_state
 
         reset_mpm_solver_state(self._backend)
@@ -593,15 +589,20 @@ class AdaptiveMPMController:
         """Check for bounded working-set overflow and expand capacity outside graph capture."""
         if not self._adaptive_enabled or self._solver is None:
             return False
-        if not hasattr(self._solver, "check_particle_working_set_status"):
+        current_cap = getattr(self._solver, "particle_working_set_capacity", None)
+        if current_cap is None or not hasattr(self._solver, "check_particle_working_set_status"):
             return False
         try:
             self._solver.check_particle_working_set_status()
             return False
         except RuntimeError as exc:
             match = _OVERFLOW_RE.search(str(exc))
-            required = int(match.group(1)) if match else self._total_particles
+            if match is None:
+                raise
+            required = int(match.group(1))
             new_cap = self._round_capacity(int(math.ceil(required * 1.35)))
+            if new_cap <= current_cap:
+                raise
             logger.warning(
                 "Adaptive MPM working set overflow (required=%d); expanding capacity to %d / %d and recapturing.",
                 required,
@@ -654,117 +655,117 @@ def build_parser() -> argparse.ArgumentParser:
         description="Agile One S carving a snow angel in Newton adaptive implicit-MPM snow."
     )
     parser.add_argument(
-        "--robot-usd",
         "--robot_usd",
+        "--robot-usd",
         dest="robot_usd",
         type=str,
         default=None,
         help="Path to the Agile One S USD asset (hands_wuji.usda). Overrides AGILE_ONE_USD.",
     )
     parser.add_argument(
-        "--robot-urdf",
         "--robot_urdf",
+        "--robot-urdf",
         dest="robot_urdf",
         type=str,
         default=None,
-        help="Path to the Agile One S URDF asset (hands_wuji.urdf). Used if --robot-usd is not set.",
+        help="Path to the Agile One S URDF asset (hands_wuji.urdf). Used if --robot_usd is not set.",
     )
     parser.add_argument(
-        "--voxel-size",
         "--voxel_size",
+        "--voxel-size",
         dest="voxel_size",
         type=float,
         default=DEFAULT_VOXEL_SIZE,
         help=f"MPM sparse-grid voxel size [m]. Defaults to {DEFAULT_VOXEL_SIZE:g}.",
     )
     parser.add_argument(
-        "--snow-thickness",
         "--snow_thickness",
+        "--snow-thickness",
         dest="snow_thickness",
         type=float,
         default=DEFAULT_SNOW_THICKNESS,
         help=f"Snow bed thickness [m]. Defaults to {DEFAULT_SNOW_THICKNESS:g}.",
     )
     parser.add_argument(
-        "--bed-half-extent",
         "--bed_half_extent",
+        "--bed-half-extent",
         dest="bed_half_extent",
         type=float,
         default=DEFAULT_BED_HALF_EXTENT,
         help=f"Half-width/length of the square snow bed [m]. Defaults to {DEFAULT_BED_HALF_EXTENT:g}.",
     )
     parser.add_argument(
-        "--sweep-cycles",
         "--sweep_cycles",
+        "--sweep-cycles",
         dest="sweep_cycles",
         type=int,
         default=3,
         help="Number of snow-angel arm/leg sweep cycles.",
     )
     parser.add_argument(
-        "--mpm-substeps",
         "--mpm_substeps",
+        "--mpm-substeps",
         dest="mpm_substeps",
         type=int,
         default=4,
         help="Implicit-MPM substeps per coupled 60 Hz frame.",
     )
     parser.add_argument(
-        "--max-steps",
         "--max_steps",
+        "--max-steps",
         dest="max_steps",
         type=int,
         default=-1,
         help="Stop after this many frames; negative runs until the viewer is closed.",
     )
     parser.add_argument(
-        "--no-adaptive-mpm",
         "--no_adaptive_mpm",
+        "--no-adaptive-mpm",
         dest="no_adaptive_mpm",
         action="store_true",
         help="Disable adaptive MPM particle sleeping and bounded working sets.",
     )
     parser.add_argument(
-        "--require-adaptive-mpm",
         "--require_adaptive_mpm",
+        "--require-adaptive-mpm",
         dest="require_adaptive_mpm",
         action="store_true",
         help="Fail instead of falling back if adaptive MPM APIs are unavailable.",
     )
     parser.add_argument(
-        "--disable-cuda-graph",
         "--disable_cuda_graph",
+        "--disable-cuda-graph",
         dest="disable_cuda_graph",
         action="store_true",
         help="Disable Newton CUDA graph capture for debugging.",
     )
     parser.add_argument(
-        "--test-resets",
         "--test_resets",
+        "--test-resets",
         dest="test_resets",
         type=int,
         default=0,
         help="Headless verification helper: trigger N live resets during playback.",
     )
     parser.add_argument(
-        "--reset-interval-steps",
         "--reset_interval_steps",
+        "--reset-interval-steps",
         dest="reset_interval_steps",
         type=int,
         default=180,
         help="Step interval between automated --test-resets triggers.",
     )
     parser.add_argument(
-        "--capture-dir",
         "--capture_dir",
+        "--capture-dir",
         dest="capture_dir",
         type=str,
         default=None,
         help="Optional directory to save rendered RGB PNG frames during playback.",
     )
     parser.add_argument(
-        "--capture-every",
         "--capture_every",
+        "--capture-every",
         dest="capture_every",
         type=int,
         default=60,
@@ -818,9 +819,6 @@ def _make_mpm_solver_cfg(
     # Otherwise, enable Newton PR #5217's guarded topology-reuse flag locally without patching upstream.
     class _AdaptiveMPMSolver(MPMSolver):
         def build(self, model, mode, env_template):
-            import warp as wp
-
-            wp.config.enable_backward = False
             config = mpm_solver_config(self.cfg)
             if hasattr(config, "reuse_grid_topology"):
                 config.reuse_grid_topology = True
@@ -934,6 +932,7 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
             asset_path=str(robot_path),
             fix_base=False,
             merge_fixed_joints=False,
+            make_instanceable=False,
             collision_props=collision_props,
             rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(rigid_body_enabled=True),
         )
@@ -949,10 +948,9 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
     # nestled cleanly into the snow surface so arms and legs carve deep sculpted ridges.
     robot_init_pos = (-0.12, 0.0, snow_thickness + 0.025)
 
-    # Rotate logos upright around Z so they face the camera cleanly without occlusion.
-    # Rz(+72 deg) turns the logo faces directly toward CAMERA_EYE = (1.72, -0.58, 2.08).
+    # Rotate logos upright around Z (x, y, z, w) so they face CAMERA_EYE cleanly without occlusion.
     _logo_yaw = math.radians(78.0)
-    logo_rot_face_cam = (math.cos(0.5 * _logo_yaw), 0.0, 0.0, math.sin(0.5 * _logo_yaw))
+    logo_rot_face_cam = (0.0, 0.0, math.sin(0.5 * _logo_yaw), math.cos(0.5 * _logo_yaw))
 
     @configclass
     class SnowAngelSceneCfg(InteractiveSceneCfg):
@@ -1038,21 +1036,21 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                     stiffness=240.0,
                     damping=30.0,
                     armature=0.05,
-                    actuator_effort_limit=220.0,
+                    joint_effort_limit=220.0,
                 ),
                 "wrists": ImplicitActuatorCfg(
                     joint_names_expr=[".*_wrist_.*"],
                     stiffness=40.0,
                     damping=6.0,
                     armature=0.02,
-                    actuator_effort_limit=40.0,
+                    joint_effort_limit=40.0,
                 ),
                 "fingers": ImplicitActuatorCfg(
                     joint_names_expr=["l_.*", "r_.*"],
                     stiffness=2.0,
                     damping=0.3,
                     armature=0.01,
-                    actuator_effort_limit=2.0,
+                    joint_effort_limit=2.0,
                 ),
             },
         )
@@ -1107,32 +1105,39 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
     return SnowAngelSceneCfg(num_envs=1, env_spacing=0.0)
 
 
-def _apply_robot_targets(robot: Any, target_map: dict[str, float], joint_lookup: dict[str, int]) -> None:
-    """Write joint position targets from ``target_map`` onto ``robot``."""
-
-    default_pos = robot.data.default_joint_pos.torch.clone()
+def _apply_robot_targets(
+    robot: Any,
+    target_map: dict[str, float],
+    joint_lookup: dict[str, int],
+    target_buf: Any,
+) -> None:
+    """Write joint position targets from ``target_map`` onto ``robot`` using a reusable tensor."""
     for name, val in target_map.items():
         idx = joint_lookup.get(name)
         if idx is not None:
-            default_pos[:, idx] = val
-    robot.set_joint_position_target(default_pos)
+            target_buf[:, idx] = val
+    robot.actuators.target_command.set_position_index(value=target_buf, full_data=True)
 
 
-def _reset_robot_supine(robot: Any, joint_lookup: dict[str, int]) -> None:
+def _reset_robot_supine(
+    robot: Any,
+    joint_lookup: dict[str, int],
+    target_buf: Any,
+    zero_vel_buf: Any,
+) -> None:
     """Restore Agile One S root and joint state cleanly to supine rest."""
-    import torch
+    robot.write_root_pose_to_sim_index(root_pose=robot.data.default_root_pose.torch)
+    robot.write_root_velocity_to_sim_index(root_velocity=robot.data.default_root_vel.torch)
 
-    root_state = robot.data.default_root_state.torch.clone()
-    robot.write_root_state_to_sim(root_state)
-
-    joint_pos = robot.data.default_joint_pos.torch.clone()
+    target_buf.copy_(robot.data.default_joint_pos.torch)
     for name, val in SUPINE_REST_POSE.items():
         idx = joint_lookup.get(name)
         if idx is not None:
-            joint_pos[:, idx] = val
-    joint_vel = torch.zeros_like(robot.data.default_joint_vel.torch)
-    robot.write_joint_state_to_sim(joint_pos, joint_vel)
-    robot.set_joint_position_target(joint_pos)
+            target_buf[:, idx] = val
+    zero_vel_buf.zero_()
+    robot.write_joint_position_to_sim_index(position=target_buf)
+    robot.write_joint_velocity_to_sim_index(velocity=zero_vel_buf)
+    robot.actuators.target_command.set_position_index(value=target_buf, full_data=True)
 
 
 def _register_ui_controls(
@@ -1187,15 +1192,21 @@ def main() -> None:
         robot_usd=args_cli.robot_usd,
         robot_urdf=args_cli.robot_urdf,
     )
-    available, reason = probe_adaptive_mpm_support(args_cli.device)
-    adaptive_enabled = resolve_adaptive_mpm_mode(
-        available=available,
-        disable_flag=args_cli.no_adaptive_mpm,
-        require_flag=args_cli.require_adaptive_mpm,
-        reason=reason,
-    )
-
-    from types import SimpleNamespace
+    if args_cli.no_adaptive_mpm:
+        adaptive_enabled = resolve_adaptive_mpm_mode(
+            available=False,
+            disable_flag=True,
+            require_flag=args_cli.require_adaptive_mpm,
+            reason="",
+        )
+    else:
+        available, reason = probe_adaptive_mpm_support(args_cli.device, check_runtime=False)
+        adaptive_enabled = resolve_adaptive_mpm_mode(
+            available=available,
+            disable_flag=False,
+            require_flag=args_cli.require_adaptive_mpm,
+            reason=reason,
+        )
 
     choreo_cfg = ChoreographyCfg(sweep_cycles=max(1, int(args_cli.sweep_cycles)))
     sim_cfg = resolve_presets(
@@ -1205,10 +1216,20 @@ def main() -> None:
     scene_cfg = create_scene_cfg(args_cli, robot_path=robot_path)
 
     with launch_simulation(SimpleNamespace(sim=sim_cfg, scene=scene_cfg), args_cli):
+        import torch
         from isaaclab_newton.physics.mpm_solver import implicit_mpm_solvers
 
         import isaaclab.sim as sim_utils
         from isaaclab.scene import InteractiveScene
+
+        if adaptive_enabled:
+            rt_available, rt_reason = probe_adaptive_mpm_support(args_cli.device, check_runtime=True)
+            adaptive_enabled = resolve_adaptive_mpm_mode(
+                available=rt_available,
+                disable_flag=False,
+                require_flag=args_cli.require_adaptive_mpm,
+                reason=rt_reason,
+            )
 
         sim = sim_utils.SimulationContext(sim_cfg)
         scene = InteractiveScene(scene_cfg)
@@ -1219,6 +1240,9 @@ def main() -> None:
         snow_bed = scene["snow_bed"]
         joint_lookup = {name: i for i, name in enumerate(robot.joint_names)}
         total_particles = int(snow_bed.num_instances * snow_bed.particles_per_object)
+
+        target_buf = robot.data.default_joint_pos.torch.clone()
+        zero_vel_buf = torch.zeros_like(robot.data.default_joint_vel.torch)
 
         backend = sim.physics_manager.backend
         mpm_solvers = implicit_mpm_solvers(backend.solver)
@@ -1231,10 +1255,11 @@ def main() -> None:
             adaptive_enabled=adaptive_enabled,
             voxel_size=args_cli.voxel_size,
         )
-        controller.attach()
-        _reset_robot_supine(robot, joint_lookup)
-        scene.write_data_to_sim()
-        backend.forward()
+        with torch.inference_mode():
+            _reset_robot_supine(robot, joint_lookup, target_buf, zero_vel_buf)
+            scene.write_data_to_sim()
+            backend.forward()
+            controller.attach()
 
         ui_state: dict[str, Any] = {
             "status": choreography_status(0.0, choreo_cfg),
@@ -1263,63 +1288,67 @@ def main() -> None:
 
         def _perform_live_reset() -> None:
             nonlocal sim_time
-            controller.reset_snow()
-            _reset_robot_supine(robot, joint_lookup)
+            backend.invalidate_graph()
+            _reset_robot_supine(robot, joint_lookup, target_buf, zero_vel_buf)
             scene.write_data_to_sim()
             backend.forward()
+            controller.reset_snow()
             sim_time = 0.0
             ui_state["status"] = choreography_status(0.0, choreo_cfg)
             ui_state["stats"] = controller.get_stats()
             logger.info("Live snow-angel reset #%d complete.", controller.reset_count)
 
-        while sim.is_running() and (args_cli.max_steps < 0 or step_count < args_cli.max_steps):
-            if ui_state["reset_requested"] or sim.consume_reset_request():
-                ui_state["reset_requested"] = False
-                _perform_live_reset()
-            elif (
-                auto_resets_remaining > 0
-                and step_count > 0
-                and step_count % max(1, int(args_cli.reset_interval_steps)) == 0
-            ):
-                auto_resets_remaining -= 1
-                _perform_live_reset()
+        with torch.inference_mode():
+            while sim.is_running() and (args_cli.max_steps < 0 or step_count < args_cli.max_steps):
+                sim_reset = sim.consume_reset_request()
+                if ui_state["reset_requested"] or sim_reset:
+                    ui_state["reset_requested"] = False
+                    _perform_live_reset()
+                elif (
+                    auto_resets_remaining > 0
+                    and step_count > 0
+                    and step_count % max(1, int(args_cli.reset_interval_steps)) == 0
+                ):
+                    auto_resets_remaining -= 1
+                    _perform_live_reset()
 
-            # Once the snow bed has settled, tighten the bounded working set before sweeping.
-            if (
-                controller.adaptive_enabled
-                and not controller.working_set_tightened
-                and sim_time >= choreo_cfg.settle_s * 0.85
-            ):
-                controller.maybe_tighten_working_set()
+                # Once the snow bed has settled, tighten the bounded working set before sweeping.
+                if (
+                    controller.adaptive_enabled
+                    and not controller.working_set_tightened
+                    and sim_time >= choreo_cfg.settle_s * 0.85
+                    and step_count % 15 == 0
+                ):
+                    controller.maybe_tighten_working_set()
 
-            targets = snow_angel_joint_targets(sim_time, choreo_cfg)
-            _apply_robot_targets(robot, targets, joint_lookup)
-            scene.write_data_to_sim()
+                targets = snow_angel_joint_targets(sim_time, choreo_cfg)
+                _apply_robot_targets(robot, targets, joint_lookup, target_buf)
+                scene.write_data_to_sim()
 
-            sim.step(render=False)
-            controller.check_and_recover_overflow()
-            scene.update(sim_dt)
+                sim.step(render=False)
+                controller.check_and_recover_overflow()
+                scene.update(sim_dt)
 
-            sim_time += sim_dt
-            step_count += 1
+                sim_time += sim_dt
+                step_count += 1
 
-            ui_state["status"] = choreography_status(sim_time, choreo_cfg)
-            if step_count % 15 == 0:
-                ui_state["stats"] = controller.get_stats()
+                ui_state["status"] = choreography_status(sim_time, choreo_cfg)
+                if step_count % 15 == 0:
+                    ui_state["stats"] = controller.get_stats()
 
-            if sim.is_rendering:
-                sim.render()
+                if sim.is_rendering:
+                    sim.render()
 
-            if capture_dir is not None and (step_count == 1 or step_count % capture_every == 0):
-                for viz in getattr(sim, "visualizers", ()):
-                    if hasattr(viz, "render_rgb_array"):
-                        rgb = viz.render_rgb_array()
-                        if rgb is not None:
-                            from PIL import Image
+                if capture_dir is not None and (step_count == 1 or step_count % capture_every == 0):
+                    for viz in getattr(sim, "visualizers", ()):
+                        if hasattr(viz, "render_rgb_array"):
+                            rgb = viz.render_rgb_array()
+                            if rgb is not None:
+                                from PIL import Image
 
-                            out_path = capture_dir / f"frame_{step_count:04d}.png"
-                            Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(out_path)
-                        break
+                                out_path = capture_dir / f"frame_{step_count:04d}.png"
+                                Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(out_path)
+                            break
 
         final_stats = controller.get_stats()
         logger.info(

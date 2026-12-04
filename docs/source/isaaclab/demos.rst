@@ -168,7 +168,7 @@ No source checkout is required.
      </aside>
      <aside class="admonition hint demo-command-note" data-demo-note="christmas-snow-angel" hidden>
        <p class="admonition-title">Christmas Snow Angel</p>
-       <p>Requires the Agile One S USD asset (pass <code>--robot-usd</code> or set <code>AGILE_ONE_USD</code>).
+       <p>Requires the Agile One S USD asset (pass <code>--robot_usd</code> or set <code>AGILE_ONE_USD</code>).
          Press <kbd>R</kbd> or click <strong>Reset Snow Angel</strong> in the Newton viewer sidebar to restore fresh snow
          and replay the sweep live. GPU particle sleeping and working-set compaction activate automatically when
          Newton PR #5217 and Warp PR #2270 are installed, falling back to standard sparse MPM otherwise.</p>
