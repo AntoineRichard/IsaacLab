@@ -166,3 +166,149 @@ def test_choreography_joint_symmetry_limits_and_smoothness():
     for name, val in demo.SUPINE_REST_POSE.items():
         assert math.isclose(rest_start[name], val, abs_tol=1e-6)
         assert math.isclose(rest_end[name], val, abs_tol=1e-6)
+
+
+def test_resolve_robot_asset_path_missing_raises(tmp_path: Path, monkeypatch):
+    """Missing Agile One S asset raises FileNotFoundError with actionable guidance."""
+    demo = _load_demo_module()
+    monkeypatch.delenv("AGILE_ONE_USD", raising=False)
+    monkeypatch.delenv("AGILE_ONE_URDF", raising=False)
+    missing = tmp_path / "does_not_exist.usda"
+    with pytest.raises(FileNotFoundError, match="robot-usd"):
+        demo.resolve_robot_asset_path(robot_usd=str(missing), default_candidates=())
+
+    existing = tmp_path / "agile.usda"
+    existing.write_text("#usda 1.0\n", encoding="utf-8")
+    assert demo.resolve_robot_asset_path(robot_usd=str(existing), default_candidates=()) == existing.resolve()
+
+
+def test_adaptive_mpm_mode_detection_and_fallback(caplog):
+    """Adaptive MPM auto-enables when available, warns & falls back when absent, and enforces strict mode."""
+    demo = _load_demo_module()
+    assert demo.resolve_adaptive_mpm_mode(
+        available=True, disable_flag=False, require_flag=False, reason=""
+    ) is True
+    assert demo.resolve_adaptive_mpm_mode(
+        available=True, disable_flag=True, require_flag=False, reason=""
+    ) is False
+
+    with caplog.at_level("WARNING"):
+        enabled = demo.resolve_adaptive_mpm_mode(
+            available=False, disable_flag=False, require_flag=False, reason="missing set_particle_sleeping"
+        )
+    assert enabled is False
+    assert "missing set_particle_sleeping" in caplog.text
+
+    with pytest.raises(RuntimeError, match="missing set_particle_sleeping"):
+        demo.resolve_adaptive_mpm_mode(
+            available=False, disable_flag=False, require_flag=True, reason="missing set_particle_sleeping"
+        )
+
+
+def test_adaptive_mpm_controller_lifecycle_and_reset():
+    """Controller enables sleeping, tightens working set after settle, and restores cleanly on reset."""
+    demo = _load_demo_module()
+
+    class _FakeArray:
+        def __init__(self, data):
+            self._data = np.asarray(data, dtype=np.float32).copy()
+
+        def numpy(self):
+            return self._data
+
+        def assign(self, other):
+            src = other._data if isinstance(other, _FakeArray) else np.asarray(other, dtype=np.float32)
+            self._data[...] = src
+
+        def zero_(self):
+            self._data.fill(0.0)
+
+    class _FakeSolver:
+        def __init__(self, total_particles: int):
+            self.total_particles = total_particles
+            self.sleeping_calls: list[dict] = []
+            self.working_set_calls: list[int] = []
+            self.particle_working_set_capacity: int | None = None
+            self._activity = np.full(total_particles, 2, dtype=np.int32)
+            self._overflow_required: int = 0
+
+        @property
+        def particle_activity(self):
+            return _FakeArray(self._activity)
+
+        def set_particle_sleeping(self, **kwargs):
+            self.sleeping_calls.append(kwargs)
+
+        def set_particle_working_set(self, state, *, particle_capacity, **kwargs):
+            self.working_set_calls.append(particle_capacity)
+            self.particle_working_set_capacity = particle_capacity
+            self._overflow_required = 0
+
+        def check_particle_working_set_status(self):
+            if self._overflow_required:
+                raise RuntimeError(
+                    f"Implicit MPM particle working set requires {self._overflow_required} slots "
+                    f"(capacity {self.particle_working_set_capacity})."
+                )
+
+    class _FakeState:
+        def __init__(self, n: int):
+            self.particle_q = _FakeArray(np.arange(n * 3, dtype=np.float32).reshape(n, 3))
+            self.particle_qd = _FakeArray(np.ones((n, 3), dtype=np.float32))
+
+    class _FakeBackend:
+        def __init__(self, n: int):
+            self.state_0 = _FakeState(n)
+            self.state_1 = _FakeState(n)
+            self.invalidated = 0
+            self.forwarded = 0
+
+        def invalidate_graph(self):
+            self.invalidated += 1
+
+        def forward(self):
+            self.forwarded += 1
+
+    total = 1000
+    solver = _FakeSolver(total)
+    backend = _FakeBackend(total)
+    reset_calls = []
+
+    ctrl = demo.AdaptiveMPMController(
+        backend=backend,
+        mpm_solver=solver,
+        total_particles=total,
+        adaptive_enabled=True,
+        reset_solver_fn=lambda b: reset_calls.append(b),
+        clone_array_fn=lambda arr: _FakeArray(arr.numpy()),
+    )
+    ctrl.attach()
+    assert len(solver.sleeping_calls) == 1
+    assert solver.sleeping_calls[0]["enabled"] is True
+
+    # Simulate outer 75% snow sleeping -> active = 250.
+    solver._activity[:750] = 0
+    solver._activity[750:850] = 1
+    solver._activity[850:] = 2
+    assert ctrl.maybe_tighten_working_set(min_capacity_fraction=0.35, headroom_factor=1.6) is True
+    assert solver.particle_working_set_capacity == 400
+    assert backend.invalidated == 1
+
+    # Perturb snow, then trigger live reset.
+    backend.state_0.particle_q.assign(np.zeros((total, 3), dtype=np.float32))
+    ctrl.reset_snow()
+    assert len(reset_calls) == 1
+    assert backend.invalidated == 2
+    assert np.allclose(backend.state_0.particle_q.numpy(), np.arange(total * 3).reshape(total, 3))
+    assert np.allclose(backend.state_0.particle_qd.numpy(), 0.0)
+    # Working set expanded back to total capacity so post-reset awake grace period cannot overflow.
+    assert solver.particle_working_set_capacity == total
+    assert ctrl.working_set_tightened is False
+
+    # Re-tighten then verify overflow recovery expands capacity cleanly.
+    solver._activity[:800] = 0
+    assert ctrl.maybe_tighten_working_set(min_capacity_fraction=0.25, headroom_factor=1.5) is True
+    solver._overflow_required = 520
+    recovered = ctrl.check_and_recover_overflow()
+    assert recovered is True
+    assert solver.particle_working_set_capacity >= 520
