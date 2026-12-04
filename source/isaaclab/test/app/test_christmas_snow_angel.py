@@ -367,3 +367,66 @@ def test_adaptive_mpm_controller_coupled_lifecycle_reset_and_fallback(demo, monk
     stock_ctrl.reset_snow()
     assert np.allclose(stock_backend.state_0.particle_q.data, initial_q)
     assert stock_ctrl.get_stats().adaptive_enabled is False
+
+
+def test_snow_material_authors_omnisurface_sss_and_preview_fallback(demo):
+    """Snow material must wire OmniSurface SSS MDL terminals plus PreviewSurface displayColor fallback."""
+    stage = Usd.Stage.CreateInMemory()
+    material = demo._create_snow_material(stage, "/Snow/Grains/Material")
+    assert material.GetPrim().IsValid()
+
+    mdl_shader = UsdShade.Shader.Get(stage, "/Snow/Grains/Material/SnowMDL")
+    assert mdl_shader.GetPrim().IsValid()
+    assert mdl_shader.GetSourceAsset("mdl").path == "OmniSurface.mdl"
+    assert mdl_shader.GetSourceAssetSubIdentifier("mdl") == "OmniSurface"
+    assert float(mdl_shader.GetInput("diffuse_reflection_roughness").Get()) >= 0.8
+    assert float(mdl_shader.GetInput("subsurface_weight").Get()) > 0.5
+    assert float(mdl_shader.GetInput("subsurface_scale").Get()) > 0.0
+    assert math.isclose(float(mdl_shader.GetInput("specular_reflection_ior").Get()), 1.31, abs_tol=1e-4)
+
+    for terminal in (material.GetSurfaceOutput, material.GetVolumeOutput, material.GetDisplacementOutput):
+        assert terminal("mdl").HasConnectedSource()
+
+    preview_prim = stage.GetPrimAtPath("/Snow/Grains/Material/DisplayColor")
+    assert preview_prim.IsValid()
+    assert UsdShade.Shader(preview_prim).GetInput("varname").Get() == "displayColor"
+
+
+def test_stratified_snow_grain_sampling_and_gather(demo):
+    """Stratified grain sampling stays within particle spheres and gathers overlapping snow render buffers."""
+    wp = demo.wp
+    n_particles, grains_per_particle = 16, 8
+    rng = np.random.default_rng(7)
+    centers_np = rng.uniform(-1.0, 1.0, size=(n_particles, 3)).astype(np.float32)
+    radii_np = np.full(n_particles, 0.008, dtype=np.float32)
+
+    particles = wp.array(centers_np, dtype=wp.vec3, device="cpu")
+    radii = wp.array(radii_np, dtype=float, device="cpu")
+    grains = wp.empty((n_particles, grains_per_particle), dtype=wp.vec3, device="cpu")
+
+    wp.launch(
+        demo._sample_stratified_snow_grains,
+        dim=grains.shape,
+        inputs=[particles, radii, grains],
+        device="cpu",
+    )
+    grains_np = grains.numpy()
+    offsets = grains_np - centers_np[:, None, :]
+    dists = np.linalg.norm(offsets, axis=-1)
+    assert np.all(dists <= radii_np[:, None] + 1e-6)
+
+    fake_model = SimpleNamespace(device="cpu", particle_radius=radii)
+    fake_solver = SimpleNamespace(grains=grains)
+    renderer = demo.SnowGrainRenderer(model=fake_model, mpm_solver=fake_solver)
+    assert renderer.grains_per_particle == grains_per_particle
+    assert renderer.total_grains == n_particles * grains_per_particle
+
+    pts_np = renderer._points.numpy()
+    r_np = renderer._radii.numpy()
+    w_np = renderer._widths.numpy()
+    c_np = renderer._colors.numpy()
+    assert pts_np.shape == (n_particles * grains_per_particle, 3)
+    assert np.allclose(pts_np, grains_np.reshape(-1, 3))
+    assert np.allclose(w_np, 2.0 * r_np)
+    assert np.all(r_np > radii_np[0] * (1.0 / grains_per_particle) ** (1.0 / 3.0))
+    assert np.all((c_np >= 0.0) & (c_np <= 1.0))

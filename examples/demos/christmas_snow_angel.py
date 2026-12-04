@@ -59,6 +59,7 @@ PARTICLES_PER_VOXEL_AXIS = 2.0
 DEFAULT_VOXEL_SIZE = 0.032
 DEFAULT_SNOW_THICKNESS = 0.15
 DEFAULT_BED_HALF_EXTENT = 1.38
+DEFAULT_GRAINS_PER_PARTICLE = 8
 
 ROBOT_PATTERN = r"/World/envs/env_.*/Robot"
 MPM_GROUND_PATTERN = r"/World/envs/env_.*/MPMGround"
@@ -66,7 +67,7 @@ RIGID_ENTRY = "robot"
 SNOW_ENTRY = "snow"
 
 # Crisp bright snow color matching the winter palette.
-SNOW_COLOR = (0.93, 0.96, 1.00)
+SNOW_COLOR = (0.96, 0.98, 1.00)
 # Snow rheology: compressible cohesive snow that carves cleanly and holds crisp imprints.
 SNOW_DENSITY = 320.0
 
@@ -711,6 +712,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Implicit-MPM substeps per coupled 60 Hz frame.",
     )
     parser.add_argument(
+        "--grains_per_particle",
+        "--grains-per-particle",
+        dest="grains_per_particle",
+        type=int,
+        default=DEFAULT_GRAINS_PER_PARTICLE,
+        help=(
+            "Passive visual snow grains advected per MPM particle (0 renders raw physics particles). "
+            f"Defaults to {DEFAULT_GRAINS_PER_PARTICLE}."
+        ),
+    )
+    parser.add_argument(
         "--max_steps",
         "--max-steps",
         dest="max_steps",
@@ -776,16 +788,279 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@wp.kernel
+def _sample_stratified_snow_grains(
+    particles: wp.array[wp.vec3],
+    radii: wp.array[float],
+    grains: wp.array2d[wp.vec3],
+):
+    """Stratified low-discrepancy grain sampling inside each particle's projection sphere.
+
+    Unlike pure uniform cube sampling, a toroidally shifted R3 quasirandom sequence avoids
+    Poisson pinholes on undisturbed snow while keeping every grain inside ``||offset|| <= r``
+    so waking sleeping snow produces no projection pop.
+    """
+    pid, k = wp.tid()
+    rng = wp.rand_init(pid * 977 + 1337)
+    fk = float(k + 1)
+    u0 = wp.frac(wp.randf(rng) + fk * 0.8191725134)
+    u1 = wp.frac(wp.randf(rng) + fk * 0.6710436067)
+    u2 = wp.frac(wp.randf(rng) + fk * 0.5497004779)
+    offset = wp.vec3(2.0 * u0 - 1.0, 2.0 * u1 - 1.0, 2.0 * u2 - 1.0) * (0.85 * radii[pid])
+    max_r = 0.96 * radii[pid]
+    norm = wp.length(offset)
+    if norm > max_r and norm > 0.0:
+        offset = offset * (max_r / norm)
+    grains[pid, k] = particles[pid] + offset
+
+
+@wp.kernel
+def _gather_snow_grains(
+    grains: wp.array2d[wp.vec3],
+    radii: wp.array[float],
+    base_color: wp.vec3,
+    radius_overlap: float,
+    points: wp.array[wp.vec3],
+    result_radii: wp.array[float],
+    widths: wp.array[float],
+    colors: wp.array[wp.vec3],
+):
+    """Flatten per-particle passive snow grains into contiguous GPU render buffers."""
+    i, j = wp.tid()
+    k = grains.shape[1]
+    index = i * k + j
+    points[index] = grains[i, j]
+    # Preserve aggregate snow volume with slight overlap so fine grains blend into soft powder.
+    radius_scale = wp.pow(1.0 / float(k), 1.0 / 3.0)
+    r = radius_overlap * radii[i] * radius_scale
+    result_radii[index] = r
+    widths[index] = 2.0 * r
+    rng = wp.rand_init(index + 1337)
+    shade = 0.94 + 0.06 * wp.randf(rng)
+    # Subtle snow-crystal glint on a small fraction of grains.
+    if wp.randf(rng) > 0.95:
+        colors[index] = wp.vec3(1.0, 1.0, 1.0)
+    else:
+        colors[index] = wp.vec3(
+            wp.min(1.0, base_color[0] * shade),
+            wp.min(1.0, base_color[1] * shade),
+            wp.min(1.0, base_color[2] * shade),
+        )
+
+
+def _create_snow_material(stage: Any, path: str) -> Any:
+    """Author a powdery subsurface-scattering OmniSurface snow MDL shader with PreviewSurface fallback."""
+    from pxr import Gf, Sdf, UsdShade
+
+    import isaaclab.sim as sim_utils
+
+    # PreviewSurface fallback for non-MDL viewers.
+    preview_cfg = sim_utils.PreviewSurfaceCfg(
+        diffuse_color=SNOW_COLOR,
+        roughness=0.92,
+        metallic=0.0,
+    )
+    with sim_utils.use_stage(stage):
+        preview_shader = UsdShade.Shader(preview_cfg.func(path, preview_cfg))
+    preview_shader.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(1.31)
+    reader = UsdShade.Shader.Define(stage, f"{path}/DisplayColor")
+    reader.CreateIdAttr("UsdPrimvarReader_float3")
+    reader.CreateInput("varname", Sdf.ValueTypeNames.String).Set("displayColor")
+    reader.CreateOutput("result", Sdf.ValueTypeNames.Float3)
+    preview_shader.GetInput("diffuseColor").ConnectToSource(reader.ConnectableAPI(), "result")
+
+    material = UsdShade.Material.Get(stage, path)
+
+    # Physically-based powdery winter snow using OVRTX's built-in OmniSurface MDL:
+    # high Oren-Nayar diffuse roughness, cool icy-blue subsurface scattering so inter-grain shadows
+    # glow softly like fresh snow instead of dark gray beads, and gentle ice-IOR (1.31) frost specular.
+    mdl_shader = UsdShade.Shader.Define(stage, f"{path}/SnowMDL")
+    mdl_shader.CreateImplementationSourceAttr(UsdShade.Tokens.sourceAsset)
+    mdl_shader.SetSourceAsset(Sdf.AssetPath("OmniSurface.mdl"), "mdl")
+    mdl_shader.SetSourceAssetSubIdentifier("OmniSurface", "mdl")
+    mdl_shader.CreateInput("diffuse_reflection_weight", Sdf.ValueTypeNames.Float).Set(1.0)
+    mdl_shader.CreateInput("diffuse_reflection_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.985, 0.992, 1.0))
+    mdl_shader.CreateInput("diffuse_reflection_roughness", Sdf.ValueTypeNames.Float).Set(0.90)
+    mdl_shader.CreateInput("metalness", Sdf.ValueTypeNames.Float).Set(0.0)
+    mdl_shader.CreateInput("specular_reflection_weight", Sdf.ValueTypeNames.Float).Set(0.18)
+    mdl_shader.CreateInput("specular_reflection_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.97, 0.99, 1.0))
+    mdl_shader.CreateInput("specular_reflection_roughness", Sdf.ValueTypeNames.Float).Set(0.28)
+    mdl_shader.CreateInput("specular_reflection_ior", Sdf.ValueTypeNames.Float).Set(1.31)
+    mdl_shader.CreateInput("subsurface_weight", Sdf.ValueTypeNames.Float).Set(0.72)
+    mdl_shader.CreateInput("subsurface_transmission_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.93, 0.97, 1.0))
+    mdl_shader.CreateInput("subsurface_scattering_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.64, 0.84, 1.0))
+    mdl_shader.CreateInput("subsurface_scale", Sdf.ValueTypeNames.Float).Set(0.028)
+    mdl_shader.CreateInput("subsurface_anisotropy", Sdf.ValueTypeNames.Float).Set(0.40)
+    mdl_shader.CreateInput("coat_weight", Sdf.ValueTypeNames.Float).Set(0.12)
+    mdl_shader.CreateInput("coat_roughness", Sdf.ValueTypeNames.Float).Set(0.10)
+    mdl_shader.CreateInput("coat_ior", Sdf.ValueTypeNames.Float).Set(1.31)
+
+    mdl_out = mdl_shader.ConnectableAPI()
+    for terminal in (material.CreateSurfaceOutput, material.CreateVolumeOutput, material.CreateDisplacementOutput):
+        terminal("mdl").ConnectToSource(mdl_out, "out")
+    return material
+
+
+class SnowGrainRenderer:
+    """GPU-only gather and publication of passive upsampled snow grains for Newton GL and OVRTX."""
+
+    def __init__(
+        self,
+        *,
+        model: Any,
+        mpm_solver: Any,
+        radius_overlap: float = 1.58,
+    ) -> None:
+        if getattr(mpm_solver, "grains", None) is None:
+            raise ValueError("SnowGrainRenderer requires an MPM solver with passive grains enabled.")
+        self._model = model
+        self._solver = mpm_solver
+        self._radius_overlap = float(radius_overlap)
+        n_particles, grains_per_particle = mpm_solver.grains.shape
+        self.grains_per_particle = int(grains_per_particle)
+        self.total_grains = int(n_particles * grains_per_particle)
+        device = model.device
+        self._points = wp.empty(self.total_grains, dtype=wp.vec3, device=device)
+        self._radii = wp.empty(self.total_grains, dtype=float, device=device)
+        self._widths = wp.empty(self.total_grains, dtype=float, device=device)
+        self._colors = wp.empty(self.total_grains, dtype=wp.vec3, device=device)
+        self.update()
+
+    def update(self) -> None:
+        """Gather the latest solver-advected snow grains into flat GPU arrays."""
+        wp.launch(
+            _gather_snow_grains,
+            dim=self._solver.grains.shape,
+            inputs=[
+                self._solver.grains,
+                self._model.particle_radius,
+                wp.vec3(*SNOW_COLOR),
+                self._radius_overlap,
+                self._points,
+                self._radii,
+                self._widths,
+                self._colors,
+            ],
+            device=self._model.device,
+        )
+
+    def draw_gl(self, viewer: Any) -> None:
+        """Publish snow grains to Newton's OpenGL viewer on GPU."""
+        self.update()
+        viewer.log_points(
+            "/snow_grains",
+            points=self._points,
+            radii=self._radii,
+            colors=self._colors,
+            hidden=False,
+        )
+
+
+def _make_snow_visualizer_cls():
+    """Build a NewtonGLVisualizer subclass that publishes upsampled GPU snow grains to GL and OVRTX."""
+    from builtins import ExceptionGroup
+
+    from isaaclab_visualizers.newton import NewtonGLBackendCfg, NewtonGLVisualizer
+
+    class _SnowAngelGLVisualizer(NewtonGLVisualizer):
+        grain_renderer: SnowGrainRenderer | None = None
+
+        def initialize(self, sim, *, cameras):
+            if self._is_initialized:
+                return
+            super().initialize(sim, cameras=cameras)
+            self._snow_queries: dict[Any, dict[str, Any]] = {}
+            for renderer in self._rtx_renderers:
+                renderer.geometry_callbacks[self] = self._update_snow_geometry
+
+        def _update_state(self):
+            state = super()._update_state()
+            if self.grain_renderer is not None:
+                self.grain_renderer.draw_gl(self._viewer)
+            return state
+
+        def _update_snow_geometry(self, renderer) -> None:
+            if self.grain_renderer is None:
+                return
+            import ovstage
+            from isaaclab_ov.stage import OVSTAGE_POINT_DTYPE
+            from ovrtx import DataAccess
+
+            from pxr import Usd, UsdGeom, UsdShade
+
+            self.grain_renderer.update()
+            queries = self._snow_queries.setdefault(renderer, {})
+            errors = renderer.drain_pending_renders()
+            if errors:
+                raise ExceptionGroup("RTX renders failed before snow grain geometry update", errors)
+
+            root = f"/SnowAngel_{id(self)}"
+            grains_path = f"{root}/Grains"
+            if not queries:
+                stage = Usd.Stage.CreateInMemory()
+                stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/Snow").GetPrim())
+                grains = UsdGeom.Points.Define(stage, "/Snow/Grains")
+                grains.CreatePointsAttr(self.grain_renderer._points.numpy())
+                grains.CreateWidthsAttr(self.grain_renderer._widths.numpy())
+                grains.SetWidthsInterpolation(UsdGeom.Tokens.vertex)
+                grains.CreateDisplayColorPrimvar(UsdGeom.Tokens.vertex).Set(self.grain_renderer._colors.numpy())
+                material = _create_snow_material(stage, "/Snow/Grains/Material")
+                UsdShade.MaterialBindingAPI.Apply(grains.GetPrim()).Bind(material)
+                usd = stage.GetRootLayer().ExportToString()
+                renderer.geometry_resources.callback(self._snow_queries.pop, renderer, None)
+                if renderer._use_ovstage:
+                    reference = ovstage.population.add_usd_reference_from_string(renderer.scene.stage, usd, root)
+                    renderer.geometry_resources.callback(renderer._remove_usd_reference, reference)
+                    ovstage.population.apply_usd_changes(renderer.scene.stage, ordinal=renderer.scene.ordinal)
+                    queries[grains_path] = renderer.geometry_resources.enter_context(
+                        renderer.scene.query([grains_path])
+                    )
+                else:
+                    reference = renderer.backend.renderer.add_usd_reference_from_string(usd, root)
+                    renderer.geometry_resources.callback(renderer.backend.renderer.remove_usd, reference)
+                    queries[grains_path] = None
+
+            stream = wp.get_stream(self.grain_renderer._model.device).cuda_stream or 1
+            if renderer._use_ovstage:
+                renderer.scene.stage.write_attribute(
+                    queries[grains_path],
+                    "points",
+                    ordinal=renderer.scene.ordinal,
+                    tensors=[ovstage.make_dltensor(self.grain_renderer._points, dtype=OVSTAGE_POINT_DTYPE)],
+                    is_array=True,
+                    semantic=ovstage.AttributeSemantic.POINT,
+                    cuda_stream=stream,
+                ).wait()
+            else:
+                renderer.backend.renderer.write_array_attribute(
+                    [grains_path],
+                    "points",
+                    [self.grain_renderer._points],
+                    data_access=DataAccess.ASYNC,
+                    cuda_stream=stream,
+                )
+
+    @configclass
+    class _SnowAngelBackendCfg(NewtonGLBackendCfg):
+        class_type: type[NewtonGLVisualizer] | str = _SnowAngelGLVisualizer
+
+    return _SnowAngelGLVisualizer, _SnowAngelBackendCfg
+
+
 def _make_mpm_solver_cfg(
     *,
     voxel_size: float,
     adaptive_enabled: bool,
+    grains_per_particle: int = DEFAULT_GRAINS_PER_PARTICLE,
 ) -> Any:
-    """Create the MPM solver config, enabling reuse_grid_topology when adaptive MPM is active."""
+    """Create the MPM solver config with optional adaptive topology reuse and passive render grains."""
     from isaaclab_newton.physics import MPMSolverCfg
     from isaaclab_newton.physics.mpm_solver import MPMSolver, mpm_solver_config
+    from newton import StateFlags
+    from newton.solvers import SolverImplicitMPM
     from warp.fem import TemporaryStore
 
+    grains = max(0, int(grains_per_particle))
     common_kwargs: dict[str, Any] = {
         "voxel_size": voxel_size,
         "grid_type": "sparse",
@@ -809,29 +1084,74 @@ def _make_mpm_solver_cfg(
         "separate_worlds": True,
     }
 
-    if not adaptive_enabled:
+    if not adaptive_enabled and grains == 0:
         return MPMSolverCfg(**common_kwargs)
 
-    # If Isaac Lab PR #8981's MPMSolverCfg already exposes reuse_grid_topology, use it directly.
-    if hasattr(MPMSolverCfg, "reuse_grid_topology"):
-        return MPMSolverCfg(reuse_grid_topology=True, **common_kwargs)
+    class _SnowAngelSolverImplicitMPM(SolverImplicitMPM):
+        """Implicit MPM solver that advects passive snow rendering grains inside every substep."""
 
-    # Otherwise, enable Newton PR #5217's guarded topology-reuse flag locally without patching upstream.
-    class _AdaptiveMPMSolver(MPMSolver):
+        def __init__(self, model, config, *, temporary_store=None):
+            self.grains = None
+            self._grain_previous = None
+            super().__init__(model, config=config, temporary_store=temporary_store)
+            if grains > 0:
+                initial_state = model.state()
+                self.grains = wp.empty(
+                    (initial_state.particle_count, grains),
+                    dtype=wp.vec3,
+                    device=initial_state.particle_q.device,
+                )
+                self._resample_snow_grains(initial_state)
+                self._grain_previous = SimpleNamespace(
+                    particle_q=wp.clone(initial_state.particle_q),
+                    mpm=SimpleNamespace(particle_transform=wp.clone(initial_state.mpm.particle_transform)),
+                )
+
+        def step(self, state_in, state_out, control, contacts, dt):
+            if self.grains is not None:
+                wp.copy(self._grain_previous.particle_q, state_in.particle_q)
+                wp.copy(self._grain_previous.mpm.particle_transform, state_in.mpm.particle_transform)
+            super().step(state_in, state_out, control, contacts, dt)
+            if self.grains is not None:
+                self.update_particle_frames(self._grain_previous, state_out, dt)
+                self.update_render_grains(self._grain_previous, state_out, self.grains, dt)
+
+        def reset(self, state, world_mask=None, flags=None):
+            super().reset(state, world_mask=world_mask, flags=flags)
+            if self.grains is None:
+                return
+            if flags is not None and not (flags & (StateFlags.PARTICLE_Q | StateFlags.PARTICLE_QD)):
+                return
+            self._resample_snow_grains(state)
+
+        def _resample_snow_grains(self, state):
+            wp.launch(
+                _sample_stratified_snow_grains,
+                dim=self.grains.shape,
+                inputs=[
+                    state.particle_q,
+                    self._mpm_model.particle_radius,
+                    self.grains,
+                ],
+                device=state.particle_q.device,
+            )
+
+    class _SnowAngelMPMSolver(MPMSolver):
+        solver_class = _SnowAngelSolverImplicitMPM
+
         def build(self, model, mode, env_template):
             config = mpm_solver_config(self.cfg)
-            if hasattr(config, "reuse_grid_topology"):
+            if adaptive_enabled and hasattr(config, "reuse_grid_topology"):
                 config.reuse_grid_topology = True
             return self.solver_class(model, config, temporary_store=TemporaryStore())
 
-    return MPMSolverCfg(class_type=_AdaptiveMPMSolver, **common_kwargs)
+    return MPMSolverCfg(class_type=_SnowAngelMPMSolver, **common_kwargs)
 
 
 def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> Any:
     """Create the proxy-coupled MJWarp + Implicit-MPM simulation configuration."""
     from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
     from isaaclab_newton.physics.coupling import CouplerEntryCfg, CouplerProxyCfg, CouplerProxyMappingCfg
-    from isaaclab_visualizers.newton import NewtonGLBackendCfg
 
     import isaaclab.sim as sim_utils
     from isaaclab.visualizers import VisualizerCfg
@@ -841,9 +1161,11 @@ def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> A
     if not str(args_cli.device).startswith("cuda"):
         raise RuntimeError("The Newton implicit-MPM snow-angel demo requires a CUDA device.")
 
+    grains_per_particle = max(0, int(args_cli.grains_per_particle))
     mpm_solver_cfg = _make_mpm_solver_cfg(
         voxel_size=args_cli.voxel_size,
         adaptive_enabled=adaptive_enabled,
+        grains_per_particle=grains_per_particle,
     )
 
     solver_cfg = CouplerProxyCfg(
@@ -883,14 +1205,30 @@ def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> A
         iterations=1,
     )
 
+    _, snow_backend_cfg_cls = _make_snow_visualizer_cls()
+    show_raw_particles = grains_per_particle == 0
+    rtx_snow_settings = {
+        "omni:rtx:rtpt:spp": ("Int", 4),
+        "omni:rtx:rtpt:maxBounces": ("UInt", 6),
+        "omni:rtx:rtpt:extraSpecularAndTransmissiveBounces": ("UInt", 3),
+    }
+
     return sim_utils.SimulationCfg(
         dt=1.0 / FPS,
         device=args_cli.device,
         gravity=(0.0, 0.0, -9.81),
         visualizer_cfgs=VisualizerCfg(
             backend=MultiBackendVisualizerCfg(
-                newton_gl=NewtonGLBackendCfg(particle_color=SNOW_COLOR),
-                newton_rtx=NewtonGLBackendCfg(initial_renderer="rtx", particle_color=SNOW_COLOR),
+                newton_gl=snow_backend_cfg_cls(
+                    particle_color=SNOW_COLOR,
+                    show_particles=show_raw_particles,
+                ),
+                newton_rtx=snow_backend_cfg_cls(
+                    initial_renderer="rtx",
+                    particle_color=SNOW_COLOR,
+                    show_particles=show_raw_particles,
+                    rtx_render_settings=rtx_snow_settings,
+                ),
             ),
             eye=CAMERA_EYE,
             lookat=CAMERA_TARGET,
@@ -1055,10 +1393,11 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
             },
         )
 
-        # Implicit-MPM snow bed.
+        # Implicit-MPM snow bed (hide raw physics spheres when passive render grains are active).
         snow_bed = MPMObjectCfg(
             prim_path="{ENV_REGEX_NS}/SnowBed",
             spawn=MPMGridCfg(
+                visible=int(args_cli.grains_per_particle) <= 0,
                 lower=(-half_extent, -half_extent, 0.0),
                 upper=(half_extent, half_extent, snow_thickness),
                 voxel_size=voxel_size,
@@ -1164,10 +1503,13 @@ def _register_ui_controls(
                 active = stats.awake + stats.support
                 pct = 100.0 * active / max(1, stats.total)
                 cap_str = f" | cap {stats.working_set_capacity:,}" if stats.working_set_capacity is not None else ""
-                imgui.text(f"Active snow: {active:,} / {stats.total:,} ({pct:.1f}%){cap_str}")
-                imgui.text(f"Sleeping snow: {stats.sleeping:,}")
+                imgui.text(f"Active MPM: {active:,} / {stats.total:,} ({pct:.1f}%){cap_str}")
+                imgui.text(f"Sleeping MPM: {stats.sleeping:,}")
             else:
-                imgui.text(f"Snow particles: {stats.total:,}")
+                imgui.text(f"MPM particles: {stats.total:,}")
+            grain_count = state_box.get("grain_count", 0)
+            if grain_count > 0:
+                imgui.text(f"Render grains: {grain_count:,} ({state_box.get('grains_per_particle', 1)}x)")
 
             if imgui.button("Reset Snow Angel"):
                 state_box["reset_requested"] = True
@@ -1261,17 +1603,29 @@ def main() -> None:
             backend.forward()
             controller.attach()
 
+        grain_renderer: SnowGrainRenderer | None = None
+        if mpm_solver is not None and getattr(mpm_solver, "grains", None) is not None:
+            grain_renderer = SnowGrainRenderer(model=backend.model, mpm_solver=mpm_solver)
+            for viz in getattr(sim, "visualizers", ()):
+                if hasattr(viz, "grain_renderer"):
+                    viz.grain_renderer = grain_renderer
+
         ui_state: dict[str, Any] = {
             "status": choreography_status(0.0, choreo_cfg),
             "stats": controller.get_stats(),
+            "grain_count": grain_renderer.total_grains if grain_renderer is not None else 0,
+            "grains_per_particle": grain_renderer.grains_per_particle if grain_renderer is not None else 0,
             "reset_requested": False,
         }
         _register_ui_controls(sim, ui_state)
 
         logger.info(
-            "Christmas snow-angel demo ready: robot=%s, particles=%d, voxel=%.3f m, adaptive_mpm=%s, cuda_graph=%s.",
+            "Christmas snow-angel demo ready: robot=%s, particles=%d, render_grains=%d (%dx), "
+            "voxel=%.3f m, adaptive_mpm=%s, cuda_graph=%s.",
             robot_path.name,
             total_particles,
+            ui_state["grain_count"],
+            ui_state["grains_per_particle"],
             args_cli.voxel_size,
             controller.adaptive_enabled,
             sim_cfg.physics.use_cuda_graph,
@@ -1293,6 +1647,8 @@ def main() -> None:
             scene.write_data_to_sim()
             backend.forward()
             controller.reset_snow()
+            if grain_renderer is not None:
+                grain_renderer.update()
             sim_time = 0.0
             ui_state["status"] = choreography_status(0.0, choreo_cfg)
             ui_state["stats"] = controller.get_stats()
