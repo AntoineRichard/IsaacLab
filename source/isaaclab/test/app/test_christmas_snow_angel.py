@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -88,3 +89,80 @@ def test_spawn_logo_mesh_is_visual_only():
         assert not mesh_prim.HasAPI(UsdPhysics.CollisionAPI)
         binding = UsdShade.MaterialBindingAPI(mesh_prim).ComputeBoundMaterial()[0]
         assert binding.GetPrim().IsValid()
+
+
+def test_supine_orientation_is_unit_quaternion_face_up():
+    """Supine root quaternion must be unit-length and rotate +X (robot face) to +Z (world up)."""
+    demo = _load_demo_module()
+    w, x, y, z = demo.SUPINE_ROOT_ROT
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    assert math.isclose(norm, 1.0, rel_tol=1e-6)
+    # Rotating local +X = (1, 0, 0) by quaternion (w, x, y, z):
+    # v_rot = (1 - 2(y^2 + z^2), 2(xy + wz), 2(xz - wy))
+    face_world = (
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y + w * z),
+        2.0 * (x * z - w * y),
+    )
+    assert math.isclose(face_world[0], 0.0, abs_tol=1e-5)
+    assert math.isclose(face_world[1], 0.0, abs_tol=1e-5)
+    assert math.isclose(face_world[2], 1.0, abs_tol=1e-5)
+
+
+def test_choreography_phase_progression():
+    """Choreography transitions cleanly through settle -> sweep -> hold."""
+    demo = _load_demo_module()
+    cfg = demo.ChoreographyCfg(settle_s=1.0, sweep_cycles=3, sweep_period_s=2.0, hold_s=1.5)
+
+    assert demo.choreography_status(0.0, cfg).phase == "settle"
+    assert demo.choreography_status(0.5, cfg).phase == "settle"
+    assert demo.choreography_status(1.0, cfg).phase == "sweep"
+    assert demo.choreography_status(4.0, cfg).phase == "sweep"
+    assert demo.choreography_status(6.99, cfg).phase == "sweep"
+    assert demo.choreography_status(7.0, cfg).phase == "hold"
+    assert demo.choreography_status(12.0, cfg).phase == "hold"
+
+
+def test_choreography_joint_symmetry_limits_and_smoothness():
+    """All choreography joint targets stay within URDF limits, mirror L/R, and vary smoothly."""
+    demo = _load_demo_module()
+    cfg = demo.ChoreographyCfg()
+    total = cfg.total_duration_s + 1.0
+    dt = 0.02
+    n_steps = int(total / dt)
+
+    prev = None
+    max_arm_roll = 0.0
+    max_hip_roll = 0.0
+    for step in range(n_steps + 1):
+        t = step * dt
+        targets = demo.snow_angel_joint_targets(t, cfg)
+        for name, val in targets.items():
+            assert math.isfinite(val), f"{name} non-finite at t={t}"
+            lo, hi = demo.AGILE_ONE_JOINT_LIMITS[name]
+            assert lo <= val <= hi, f"{name}={val:.3f} outside [{lo}, {hi}] at t={t:.2f}"
+
+        # Mirror symmetry for left/right roll joints; identical sign for elbows.
+        assert math.isclose(targets["left_shoulder_roll_joint"], -targets["right_shoulder_roll_joint"], abs_tol=1e-6)
+        assert math.isclose(targets["left_hip_roll_joint"], -targets["right_hip_roll_joint"], abs_tol=1e-6)
+        assert math.isclose(targets["left_elbow_joint"], targets["right_elbow_joint"], abs_tol=1e-6)
+
+        max_arm_roll = max(max_arm_roll, targets["left_shoulder_roll_joint"])
+        max_hip_roll = max(max_hip_roll, targets["left_hip_roll_joint"])
+
+        if prev is not None:
+            for name, val in targets.items():
+                # No discontinuous jumps: max angular speed <= 5 rad/s.
+                assert abs(val - prev[name]) / dt < 5.0, f"Discontinuity on {name} at t={t:.2f}"
+        prev = targets
+
+    # Reaches full snow-angel wing and leg sweeps.
+    assert max_arm_roll >= 2.0
+    assert max_hip_roll >= 0.55
+
+    # Settle and hold phases stay at supine rest pose.
+    rest_start = demo.snow_angel_joint_targets(0.0, cfg)
+    rest_end = demo.snow_angel_joint_targets(cfg.total_duration_s + 0.5, cfg)
+    for name, val in demo.SUPINE_REST_POSE.items():
+        assert math.isclose(rest_start[name], val, abs_tol=1e-6)
+        assert math.isclose(rest_end[name], val, abs_tol=1e-6)
