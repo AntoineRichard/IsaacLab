@@ -50,9 +50,9 @@ DEFAULT_ROBOT_CANDIDATES: tuple[Path, ...] = (
 
 FPS = 60.0
 PARTICLES_PER_VOXEL_AXIS = 2.0
-DEFAULT_VOXEL_SIZE = 0.036
-DEFAULT_SNOW_THICKNESS = 0.14
-DEFAULT_BED_HALF_EXTENT = 1.45
+DEFAULT_VOXEL_SIZE = 0.032
+DEFAULT_SNOW_THICKNESS = 0.15
+DEFAULT_BED_HALF_EXTENT = 1.38
 
 ROBOT_PATTERN = r"/World/envs/env_.*/Robot"
 MPM_GROUND_PATTERN = r"/World/envs/env_.*/MPMGround"
@@ -130,13 +130,13 @@ SUPINE_REST_POSE: dict[str, float] = {
     "head_pitch_joint": 0.0,
 }
 
-CAMERA_EYE = (2.25, -1.55, 2.55)
-CAMERA_TARGET = (-0.05, 0.0, 0.08)
+CAMERA_EYE = (1.68, -0.38, 2.05)
+CAMERA_TARGET = (-0.16, 0.0, 0.08)
 
 _OVERFLOW_RE = re.compile(r"requires\s+(\d+)\s+slots")
 
 
-@dataclass(frozen=True)
+@dataclass
 class LogoMeshCfg:
     """Configuration for spawning one visual-only 3D logo mesh on a USD stage."""
 
@@ -144,10 +144,13 @@ class LogoMeshCfg:
     scale: float = 12.0
     asset_dir: Path = ASSETS_DIR
     func: Callable[..., Any] | None = None
+    copy_from_source: bool = False
+    visible: bool = True
+    semantic_tags: list[tuple[str, str]] | None = None
 
     def __post_init__(self) -> None:
         if self.func is None:
-            object.__setattr__(self, "func", spawn_logo_mesh)
+            self.func = spawn_logo_mesh
 
 
 def load_logo_meshes(asset_dir: Path = ASSETS_DIR) -> dict[str, dict[str, Any]]:
@@ -227,9 +230,9 @@ class ChoreographyCfg:
     sweep_period_s: float = 2.6
     hold_s: float = 2.0
     arm_roll_rest: float = 0.15
-    arm_roll_peak: float = 2.35
+    arm_roll_peak: float = 2.45
     hip_roll_rest: float = 0.06
-    hip_roll_peak: float = 0.65
+    hip_roll_peak: float = 0.72
     elbow_rest: float = 1.50
     elbow_peak: float = 1.42
     head_yaw_amp: float = 0.12
@@ -348,6 +351,8 @@ def probe_adaptive_mpm_support(device: str) -> tuple[bool, str]:
 
     try:
         import warp as wp
+
+        wp.config.enable_backward = False
         from newton.solvers import SolverImplicitMPM
     except Exception as exc:  # pragma: no cover - defensive import guard
         return False, f"failed to import Newton/Warp adaptive MPM APIs ({exc})"
@@ -363,6 +368,7 @@ def probe_adaptive_mpm_support(device: str) -> tuple[bool, str]:
     if not hasattr(SolverImplicitMPM.Config, "reuse_grid_topology"):
         return False, "SolverImplicitMPM.Config is missing reuse_grid_topology"
 
+    wp.config.enable_backward = False
     wp.init()
     if not hasattr(wp, "is_conditional_graph_supported") or not wp.is_conditional_graph_supported():
         return False, "Warp conditional CUDA graph support is unavailable (Warp PR #2270 + CUDA >= 12.4 required)"
@@ -431,11 +437,13 @@ class AdaptiveMPMController:
         stress_threshold: float = 0.08,
         collider_lookahead: float = 0.12,
         page_size: int = 0,
+        entry_name: str = SNOW_ENTRY,
         reset_solver_fn: Callable[[Any], None] | None = None,
         clone_array_fn: Callable[[Any], Any] | None = None,
     ) -> None:
         self._backend = backend
         self._solver = mpm_solver
+        self._entry_name = entry_name
         self._total_particles = int(total_particles)
         self._adaptive_enabled = bool(adaptive_enabled and mpm_solver is not None)
         self._voxel_size = float(voxel_size)
@@ -469,6 +477,15 @@ class AdaptiveMPMController:
         from isaaclab_newton.physics.mpm_solver import reset_mpm_solver_state
 
         reset_mpm_solver_state(self._backend)
+
+    def _mpm_entry_state(self) -> Any:
+        """Return the MPM sub-solver state (syncing coupled entry state when using a coupler)."""
+        root_solver = getattr(self._backend, "solver", None)
+        if root_solver is not None and hasattr(root_solver, "entry_state"):
+            if hasattr(root_solver, "sync_entry_states"):
+                root_solver.sync_entry_states(self._backend.state_0)
+            return root_solver.entry_state(self._entry_name)
+        return self._backend.state_0
 
     def _round_capacity(self, capacity: int) -> int:
         cap = max(1, min(int(capacity), self._total_particles))
@@ -558,7 +575,7 @@ class AdaptiveMPMController:
 
         self._backend.invalidate_graph()
         self._solver.set_particle_working_set(
-            self._backend.state_0,
+            self._mpm_entry_state(),
             particle_capacity=capacity,
             page_size=self._page_size,
         )
@@ -593,7 +610,7 @@ class AdaptiveMPMController:
             )
             self._backend.invalidate_graph()
             self._solver.set_particle_working_set(
-                self._backend.state_0,
+                self._mpm_entry_state(),
                 particle_capacity=new_cap,
                 page_size=self._page_size,
             )
@@ -620,7 +637,7 @@ class AdaptiveMPMController:
         if self._adaptive_enabled and self._solver is not None and self.working_set_tightened:
             full_cap = self._round_capacity(self._total_particles)
             self._solver.set_particle_working_set(
-                self._backend.state_0,
+                self._mpm_entry_state(),
                 particle_capacity=full_cap,
                 page_size=self._page_size,
             )
@@ -737,6 +754,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=180,
         help="Step interval between automated --test-resets triggers.",
     )
+    parser.add_argument(
+        "--capture-dir",
+        "--capture_dir",
+        dest="capture_dir",
+        type=str,
+        default=None,
+        help="Optional directory to save rendered RGB PNG frames during playback.",
+    )
+    parser.add_argument(
+        "--capture-every",
+        "--capture_every",
+        dest="capture_every",
+        type=int,
+        default=60,
+        help="Save a frame every N steps when --capture-dir is set.",
+    )
     add_launcher_args(parser)
     parser.set_defaults(visualizer=["newton_rtx"])
     return parser
@@ -756,10 +789,10 @@ def _make_mpm_solver_cfg(
         "voxel_size": voxel_size,
         "grid_type": "sparse",
         "grid_padding": 0,
-        "max_active_cell_count": 1 << 18,
-        "max_leaf_node_count": 1 << 15,
-        "max_lower_node_count": 1 << 11,
-        "max_upper_node_count": 1 << 9,
+        "max_active_cell_count": 1 << 16,
+        "max_leaf_node_count": 1 << 13,
+        "max_lower_node_count": 1 << 10,
+        "max_upper_node_count": 1 << 8,
         "max_iterations": 48,
         "tolerance": 1.0e-4,
         "solver": "auto",
@@ -768,7 +801,7 @@ def _make_mpm_solver_cfg(
         "integration_scheme": "pic",
         "strain_basis": "P0",
         "velocity_basis": "Q1",
-        "collider_basis": "S2",
+        "collider_basis": "Q1",
         "collider_velocity_mode": "forward",
         "air_drag": 0.4,
         "project_outside_colliders": False,
@@ -784,16 +817,16 @@ def _make_mpm_solver_cfg(
 
     # Otherwise, enable Newton PR #5217's guarded topology-reuse flag locally without patching upstream.
     class _AdaptiveMPMSolver(MPMSolver):
-        def _create_solver(self, model):
+        def build(self, model, mode, env_template):
+            import warp as wp
+
+            wp.config.enable_backward = False
             config = mpm_solver_config(self.cfg)
             if hasattr(config, "reuse_grid_topology"):
                 config.reuse_grid_topology = True
             return self.solver_class(model, config, temporary_store=TemporaryStore())
 
-    class _AdaptiveMPMSolverCfg(MPMSolverCfg):
-        class_type: type = _AdaptiveMPMSolver
-
-    return _AdaptiveMPMSolverCfg(**common_kwargs)
+    return MPMSolverCfg(class_type=_AdaptiveMPMSolver, **common_kwargs)
 
 
 def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> Any:
@@ -826,7 +859,7 @@ def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> A
                 ),
                 bodies=[ROBOT_PATTERN, MPM_GROUND_PATTERN],
                 include_static_shapes=False,
-                substeps=2,
+                substeps=4,
             ),
             CouplerEntryCfg(
                 name=SNOW_ENTRY,
@@ -912,31 +945,38 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
             rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(rigid_body_enabled=True),
         )
 
-    # Center head (-0.42 m from pelvis) and feet (+0.78 m from pelvis) around x = 0.
-    robot_init_pos = (-0.16, 0.0, snow_thickness + 0.04)
+    # Center head (-0.42 m from pelvis) and feet (+0.78 m from pelvis) around x = 0,
+    # nestled cleanly into the snow surface so arms and legs carve deep sculpted ridges.
+    robot_init_pos = (-0.12, 0.0, snow_thickness + 0.025)
 
-    # Rotate logos upright around Z so they face the camera at (+X, -Y, +Z) cleanly.
-    logo_rot_face_cam = (math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5))
+    # Rotate logos upright around Z so they face the camera cleanly without occlusion.
+    # Rz(+72 deg) turns the logo faces directly toward CAMERA_EYE = (1.72, -0.58, 2.08).
+    _logo_yaw = math.radians(78.0)
+    logo_rot_face_cam = (math.cos(0.5 * _logo_yaw), 0.0, 0.0, math.sin(0.5 * _logo_yaw))
 
     @configclass
     class SnowAngelSceneCfg(InteractiveSceneCfg):
         """Coupled supine Agile One S, MPM snow bed, studio lighting, and 3D branding."""
 
-        # Visual winter ground apron surrounding the snow bed.
+        # Matte dark winter-slate studio floor surrounding the snow bed (no checkerboard).
         backdrop_ground = AssetBaseCfg(
             prim_path="/World/PresentationGround",
-            spawn=sim_utils.GroundPlaneCfg(
-                size=(18.0, 18.0),
-                color=(0.14, 0.19, 0.27),
+            spawn=sim_utils.CuboidCfg(
+                size=(24.0, 24.0, 0.04),
+                visual_material=sim_utils.PreviewSurfaceCfg(
+                    diffuse_color=(0.07, 0.10, 0.15),
+                    roughness=0.92,
+                    metallic=0.02,
+                ),
             ),
-            init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, -0.02)),
+            init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, -0.06)),
         )
 
         # Shared kinematic collider slab supporting both the robot and the MPM snow bed.
         mpm_ground = RigidObjectCfg(
             prim_path="{ENV_REGEX_NS}/MPMGround",
             spawn=sim_utils.CuboidCfg(
-                size=(2.0 * half_extent + 0.6, 2.0 * half_extent + 0.6, 0.10),
+                size=(2.0 * half_extent + 0.18, 2.0 * half_extent + 0.18, 0.10),
                 rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(
                     rigid_body_enabled=True,
                     kinematic_enabled=True,
@@ -947,31 +987,31 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                     dynamic_friction=0.75,
                 ),
                 visual_material=sim_utils.PreviewSurfaceCfg(
-                    diffuse_color=(0.80, 0.86, 0.94),
+                    diffuse_color=(0.14, 0.19, 0.26),
                     roughness=0.85,
-                    metallic=0.0,
+                    metallic=0.05,
                 ),
             ),
             init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, -0.05)),
         )
 
-        # Grazing winter key sunlight casts crisp shadows inside the carved angel imprint.
+        # Low grazing winter sunlight casts crisp cool shadows inside the carved snow-angel ridges.
         sun_light = AssetBaseCfg(
             prim_path="/World/SunLight",
             spawn=sim_utils.DistantLightCfg(
-                intensity=2600.0,
-                angle=1.2,
-                color=(1.0, 0.96, 0.90),
+                intensity=3200.0,
+                angle=0.8,
+                color=(1.0, 0.95, 0.88),
             ),
-            init_state=AssetBaseCfg.InitialStateCfg(rot=(0.88, -0.25, 0.35, -0.20)),
+            init_state=AssetBaseCfg.InitialStateCfg(rot=(0.76, -0.45, 0.42, -0.21)),
         )
 
-        # Cool wintry sky fill light.
+        # Cool wintry sky fill light to tint snow shadows icy blue.
         dome_light = AssetBaseCfg(
             prim_path="/World/DomeLight",
             spawn=sim_utils.DomeLightCfg(
-                intensity=1100.0,
-                color=(0.74, 0.84, 0.98),
+                intensity=950.0,
+                color=(0.68, 0.80, 0.98),
             ),
         )
 
@@ -995,15 +1035,24 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                         "waist_.*",
                         "head_.*",
                     ],
-                    stiffness=320.0,
-                    damping=32.0,
-                    effort_limit_sim=220.0,
+                    stiffness=240.0,
+                    damping=30.0,
+                    armature=0.05,
+                    actuator_effort_limit=220.0,
                 ),
-                "hands": ImplicitActuatorCfg(
-                    joint_names_expr=[".*_wrist_.*", "l_.*", "r_.*"],
-                    stiffness=35.0,
-                    damping=4.0,
-                    effort_limit_sim=40.0,
+                "wrists": ImplicitActuatorCfg(
+                    joint_names_expr=[".*_wrist_.*"],
+                    stiffness=40.0,
+                    damping=6.0,
+                    armature=0.02,
+                    actuator_effort_limit=40.0,
+                ),
+                "fingers": ImplicitActuatorCfg(
+                    joint_names_expr=["l_.*", "r_.*"],
+                    stiffness=2.0,
+                    damping=0.3,
+                    armature=0.01,
+                    actuator_effort_limit=2.0,
                 ),
             },
         )
@@ -1022,35 +1071,35 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                     density=SNOW_DENSITY,
                     young_modulus=1.2e6,
                     poisson_ratio=0.25,
-                    friction=0.45,
-                    damping=0.02,
-                    yield_pressure=1.6e5,
-                    tensile_yield_ratio=0.12,
-                    yield_stress=1.2e3,
-                    hardening=4.0,
-                    dilatancy=0.6,
+                    friction=0.55,
+                    damping=0.025,
+                    yield_pressure=1.2e5,
+                    tensile_yield_ratio=0.15,
+                    yield_stress=1.6e3,
+                    hardening=6.0,
+                    dilatancy=0.4,
                     viscosity=0.0,
                 ),
                 visual_color=SNOW_COLOR,
             ),
         )
 
-        # Visual-only 3D Isaac Lab logo above the head edge of the snow bed.
+        # Visual-only 3D Isaac Lab logo crowning the top-left head edge of the snow bed.
         logo_il3 = AssetBaseCfg(
             prim_path="/World/Logos/IL3",
-            spawn=LogoMeshCfg(part_name="IL3", scale=12.0),
+            spawn=LogoMeshCfg(part_name="IL3", scale=11.5),
             init_state=AssetBaseCfg.InitialStateCfg(
-                pos=(-half_extent + 0.24, 0.0, snow_thickness + 0.005),
+                pos=(-half_extent + 0.22, -0.44, snow_thickness + 0.004),
                 rot=logo_rot_face_cam,
             ),
         )
 
-        # Visual-only 3D NVIDIA Eye logo at the foot/foreground edge of the snow bed.
+        # Visual-only 3D NVIDIA Eye logo crowning the top-right head edge beside IL3.
         logo_nvidia = AssetBaseCfg(
             prim_path="/World/Logos/NVIDIAEye",
             spawn=LogoMeshCfg(part_name="NVIDIAEye", scale=10.5),
             init_state=AssetBaseCfg.InitialStateCfg(
-                pos=(half_extent - 0.24, 0.0, snow_thickness + 0.005),
+                pos=(-half_extent + 0.22, 0.48, snow_thickness + 0.004),
                 rot=logo_rot_face_cam,
             ),
         )
@@ -1151,20 +1200,23 @@ def main() -> None:
         reason=reason,
     )
 
+    from types import SimpleNamespace
+
     choreo_cfg = ChoreographyCfg(sweep_cycles=max(1, int(args_cli.sweep_cycles)))
     sim_cfg = resolve_presets(
         create_sim_cfg(args_cli, adaptive_enabled=adaptive_enabled),
         overrides={"visualizer_cfgs.backend": args_cli.visualizer},
     )
+    scene_cfg = create_scene_cfg(args_cli, robot_path=robot_path)
 
-    with launch_simulation(sim_cfg, args_cli):
+    with launch_simulation(SimpleNamespace(sim=sim_cfg, scene=scene_cfg), args_cli):
         from isaaclab_newton.physics.mpm_solver import implicit_mpm_solvers
 
         import isaaclab.sim as sim_utils
         from isaaclab.scene import InteractiveScene
 
         sim = sim_utils.SimulationContext(sim_cfg)
-        scene = InteractiveScene(create_scene_cfg(args_cli, robot_path=robot_path))
+        scene = InteractiveScene(scene_cfg)
         sim.reset()
         sim.set_camera_view(eye=CAMERA_EYE, target=CAMERA_TARGET)
 
@@ -1209,6 +1261,10 @@ def main() -> None:
         sim_time = 0.0
         step_count = 0
         auto_resets_remaining = max(0, int(args_cli.test_resets))
+        capture_dir = Path(args_cli.capture_dir).expanduser().resolve() if args_cli.capture_dir else None
+        if capture_dir is not None:
+            capture_dir.mkdir(parents=True, exist_ok=True)
+        capture_every = max(1, int(args_cli.capture_every))
 
         def _perform_live_reset() -> None:
             nonlocal sim_time
@@ -1258,6 +1314,17 @@ def main() -> None:
 
             if sim.is_rendering:
                 sim.render()
+
+            if capture_dir is not None and (step_count == 1 or step_count % capture_every == 0):
+                for viz in getattr(sim, "visualizers", ()):
+                    if hasattr(viz, "render_rgb_array"):
+                        rgb = viz.render_rgb_array()
+                        if rgb is not None:
+                            from PIL import Image
+
+                            out_path = capture_dir / f"frame_{step_count:04d}.png"
+                            Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(out_path)
+                        break
 
         final_stats = controller.get_stats()
         logger.info(
