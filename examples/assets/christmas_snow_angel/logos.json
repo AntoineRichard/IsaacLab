@@ -1,0 +1,42 @@
+{
+  "units": "metres",
+  "up_axis": "Z",
+  "source_artifact": "il3-matterhorn.glb",
+  "source_sha256": "710b2ba3c370839e6675727935bbc9608a563362831dc122deb9c8f145d1d46b",
+  "coordinates": "Recentered per part: XY midpoint at (0, 0), bottom at z = 0, upright in XZ plane.",
+  "colors": "Original linear RGB float baseColorFactor values from the approved glTF materials.",
+  "parts": [
+    {
+      "name": "IL3",
+      "vertices": 3270,
+      "triangles": 6528,
+      "watertight": true,
+      "color": [
+        0.0035010159481316805,
+        0.003935939632356167,
+        0.004400849808007479
+      ],
+      "extents_m": [
+        0.047027863562107086,
+        0.005480000749230385,
+        0.024479996412992477
+      ]
+    },
+    {
+      "name": "NVIDIAEye",
+      "vertices": 5164,
+      "triangles": 10344,
+      "watertight": true,
+      "color": [
+        0.18116424977779388,
+        0.48514994978904724,
+        0.0
+      ],
+      "extents_m": [
+        0.05251939594745636,
+        0.006480001378804445,
+        0.03488210216164589
+      ]
+    }
+  ]
+}
