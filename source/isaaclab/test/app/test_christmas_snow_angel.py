@@ -430,3 +430,35 @@ def test_stratified_snow_grain_sampling_and_gather(demo):
     assert np.allclose(w_np, 2.0 * r_np)
     assert np.all(r_np > radii_np[0] * (1.0 / grains_per_particle) ** (1.0 / 3.0))
     assert np.all((c_np >= 0.0) & (c_np <= 1.0))
+
+
+def test_snow_terrain_height_and_visual_only_spawner(demo):
+    """Surrounding winter terrain must stay below the snow bed cavity, rise at the rim, and add zero physics."""
+    half = demo.DEFAULT_BED_HALF_EXTENT
+    thick = demo.DEFAULT_SNOW_THICKNESS
+
+    # Inside the snow plot cavity, terrain stays safely below z = 0 so it never pokes through carved snow.
+    assert float(demo.snow_terrain_height(0.0, 0.0, half_extent=half, snow_thickness=thick)) < 0.0
+    assert float(demo.snow_terrain_height(half - 0.15, half - 0.15, half_extent=half, snow_thickness=thick)) < 0.0
+
+    # Right outside the snow plot rim, terrain sits near snow_thickness; far background rises into alpine hills.
+    rim_z = float(demo.snow_terrain_height(half + 0.05, 0.0, half_extent=half, snow_thickness=thick))
+    assert thick - 0.02 <= rim_z <= thick + 0.05
+    hill_z = float(demo.snow_terrain_height(-12.0, 0.0, half_extent=half, snow_thickness=thick))
+    assert hill_z > thick + 1.0
+
+    stage = Usd.Stage.CreateInMemory()
+    root = demo.spawn_snow_terrain(
+        "/World/SnowTerrain",
+        demo.SnowTerrainCfg(bed_half_extent=half, snow_thickness=thick, grid_resolution=32),
+        stage=stage,
+    )
+    assert root.IsValid()
+    for part in ("SnowGround", "TreeTrunks", "TreeFoliage", "TreeSnow", "Boulders"):
+        prim = stage.GetPrimAtPath(f"/World/SnowTerrain/{part}")
+        assert prim.IsValid() and prim.IsA(UsdGeom.Mesh)
+
+    for prim in stage.Traverse():
+        assert not prim.HasAPI(UsdPhysics.CollisionAPI)
+        assert not prim.HasAPI(UsdPhysics.RigidBodyAPI)
+        assert not prim.HasAPI(UsdPhysics.ArticulationRootAPI)

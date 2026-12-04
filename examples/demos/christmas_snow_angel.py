@@ -29,6 +29,8 @@ import logging
 import math
 import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -137,8 +139,8 @@ SUPINE_REST_POSE: dict[str, float] = {
     "head_pitch_joint": 0.0,
 }
 
-CAMERA_EYE = (1.68, -0.38, 2.05)
-CAMERA_TARGET = (-0.16, 0.0, 0.08)
+CAMERA_EYE = (2.15, -0.42, 1.78)
+CAMERA_TARGET = (-0.38, 0.0, 0.24)
 
 _OVERFLOW_RE = re.compile(r"requires\s+(\d+)\s+slots")
 
@@ -222,6 +224,475 @@ class LogoMeshCfg(SpawnerCfg):
     part_name: str = "IL3"
     scale: float = 12.0
     asset_dir: Path = ASSETS_DIR
+    copy_from_source: bool = False
+
+
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def snow_terrain_height(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    half_extent: float = DEFAULT_BED_HALF_EXTENT,
+    snow_thickness: float = DEFAULT_SNOW_THICKNESS,
+) -> np.ndarray:
+    """Evaluate the continuous rolling winter terrain heightfield surrounding the MPM snow plot.
+
+    Inside the dynamic snow plot ``(|x|, |y| < half_extent)`` the terrain stays depressed below
+    ``z = 0`` so it never protrudes through carved snow-angel imprints. Along the plot perimeter
+    it rises smoothly to ``snow_thickness`` so the dynamic snow bed blends seamlessly into
+    surrounding wind-sculpted snowdrifts and rolling alpine hills, while keeping the camera
+    foreground corridor unobstructed.
+    """
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    d = np.maximum(np.abs(x_arr) - half_extent, np.abs(y_arr) - half_extent)
+
+    # Smooth rim ramp from cavity (-0.02 m) up flush with the grain top (+0.005 m) so no step/shadow appears.
+    rim_blend = _smoothstep(-0.10, 0.02, d)
+    base_z = -0.02 + (snow_thickness + 0.005 + 0.02) * rim_blend
+
+    # Gentle wind-sculpted near-field snowdrifts just outside the plot.
+    w_drift = _smoothstep(0.06, 1.5, d)
+    drifts = (
+        0.10 * np.sin(0.55 * x_arr + 0.35 * y_arr + 0.6)
+        + 0.075 * np.cos(0.42 * x_arr - 0.68 * y_arr + 1.2)
+        + 0.04 * np.sin(1.25 * x_arr + 1.05 * y_arr - 0.4)
+        + 0.025 * np.cos(1.75 * x_arr - 1.40 * y_arr + 2.1)
+    )
+
+    # Sweeping alpine background hills outside the clearing.
+    w_hill = _smoothstep(1.8, 11.5, d)
+    hills = (
+        1.15 * (0.5 + 0.5 * np.sin(0.14 * x_arr + 0.17 * y_arr + 0.4))
+        + 0.85 * (0.5 + 0.5 * np.cos(0.18 * x_arr - 0.13 * y_arr - 0.9))
+        + 0.42 * np.sin(0.30 * x_arr + 0.26 * y_arr + 1.7)
+    )
+
+    # Gentle amphitheater slope behind (-X) and flanking (+/-Y) the clearing; keep +X foreground low.
+    back_rise = 0.085 * np.power(np.maximum(0.0, -x_arr - 2.0), 1.28)
+    side_rise = 0.050 * np.power(np.maximum(0.0, np.abs(y_arr) - 2.4), 1.22)
+    cam_corridor_suppress = 1.0 - 0.80 * _smoothstep(0.8, 3.2, x_arr) * (1.0 - _smoothstep(1.8, 5.2, np.abs(y_arr)))
+
+    outer_relief = (w_drift * drifts + w_hill * hills + back_rise + side_rise) * cam_corridor_suppress
+    # Keep the rim anchored cleanly to snow_thickness right at d = 0.
+    outer_relief = outer_relief * _smoothstep(0.04, 0.55, d)
+    return base_z + np.minimum(outer_relief, 6.5)
+
+
+def _append_mesh_chunk(
+    verts_list: list[np.ndarray],
+    faces_list: list[np.ndarray],
+    offset: int,
+    verts: np.ndarray,
+    faces: np.ndarray,
+) -> int:
+    verts_list.append(verts.astype(np.float32, copy=False))
+    faces_list.append(faces.astype(np.int32, copy=False) + offset)
+    return offset + len(verts)
+
+
+def _build_pine_tree_geometry(
+    cx: float,
+    cy: float,
+    ground_z: float,
+    height: float,
+    radius: float,
+    seed: int,
+) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    """Build trunk, scalloped conifer foliage tiers, and snow-laden bough caps for one spruce tree."""
+    rng = np.random.default_rng(seed)
+    yaw0 = float(rng.uniform(0.0, 2.0 * math.pi))
+    lean_x = float(rng.uniform(-0.03, 0.03))
+    lean_y = float(rng.uniform(-0.03, 0.03))
+
+    # 1. Tapered bark trunk.
+    n_trunk = 8
+    trunk_h = height * 0.42
+    r_bot = max(0.055, radius * 0.13)
+    r_top = r_bot * 0.45
+    ang = np.linspace(0.0, 2.0 * math.pi, n_trunk, endpoint=False) + yaw0
+    z0 = ground_z - 0.25
+    z1 = ground_z + trunk_h
+    t_verts = np.zeros((2 * n_trunk, 3), dtype=np.float32)
+    t_verts[:n_trunk, 0] = cx + r_bot * np.cos(ang)
+    t_verts[:n_trunk, 1] = cy + r_bot * np.sin(ang)
+    t_verts[:n_trunk, 2] = z0
+    t_verts[n_trunk:, 0] = cx + lean_x * trunk_h + r_top * np.cos(ang)
+    t_verts[n_trunk:, 1] = cy + lean_y * trunk_h + r_top * np.sin(ang)
+    t_verts[n_trunk:, 2] = z1
+    t_faces = []
+    for i in range(n_trunk):
+        ni = (i + 1) % n_trunk
+        t_faces.append([i, ni, n_trunk + ni])
+        t_faces.append([i, n_trunk + ni, n_trunk + i])
+    trunk_mesh = (t_verts, np.asarray(t_faces, dtype=np.int32))
+
+    # 2. Overlapping scalloped foliage tiers + matching snow caps resting on top of each tier.
+    n_tiers = 6
+    n_seg = 16
+    n_lobes = 8
+    fol_verts_list: list[np.ndarray] = []
+    fol_faces_list: list[np.ndarray] = []
+    fol_off = 0
+    snow_verts_list: list[np.ndarray] = []
+    snow_faces_list: list[np.ndarray] = []
+    snow_off = 0
+
+    for tier in range(n_tiers):
+        frac = tier / float(n_tiers - 1)
+        base_z = ground_z + height * (0.14 + 0.64 * frac)
+        tier_h = height * (0.34 - 0.14 * frac)
+        tier_r = radius * (1.0 - 0.72 * frac) * float(rng.uniform(0.92, 1.08))
+        tier_yaw = yaw0 + tier * 0.65 + float(rng.uniform(-0.18, 0.18))
+        bx = cx + lean_x * (base_z - ground_z)
+        by = cy + lean_y * (base_z - ground_z)
+
+        theta = np.linspace(0.0, 2.0 * math.pi, n_seg, endpoint=False) + tier_yaw
+        scallop = 1.0 + 0.18 * np.cos(n_lobes * (theta - tier_yaw))
+        rim_r = tier_r * scallop
+        mid_r = tier_r * 0.52 * (1.0 + 0.10 * np.cos(n_lobes * (theta - tier_yaw)))
+
+        # Vertices: [0]=apex, [1..n_seg]=mid ring, [n_seg+1..2*n_seg]=outer drooping rim, [2*n_seg+1]=center base
+        v = np.zeros((2 * n_seg + 2, 3), dtype=np.float32)
+        v[0] = [bx + lean_x * tier_h, by + lean_y * tier_h, base_z + tier_h]
+        v[1 : n_seg + 1, 0] = bx + mid_r * np.cos(theta)
+        v[1 : n_seg + 1, 1] = by + mid_r * np.sin(theta)
+        v[1 : n_seg + 1, 2] = base_z + tier_h * 0.48
+        v[n_seg + 1 : 2 * n_seg + 1, 0] = bx + rim_r * np.cos(theta)
+        v[n_seg + 1 : 2 * n_seg + 1, 1] = by + rim_r * np.sin(theta)
+        v[n_seg + 1 : 2 * n_seg + 1, 2] = base_z - 0.04 * tier_r * scallop
+        v[2 * n_seg + 1] = [bx, by, base_z + 0.08 * tier_h]
+
+        f = []
+        for i in range(n_seg):
+            ni = (i + 1) % n_seg
+            m0, m1 = 1 + i, 1 + ni
+            r0, r1 = n_seg + 1 + i, n_seg + 1 + ni
+            f.append([0, m0, m1])
+            f.append([m0, r0, r1])
+            f.append([m0, r1, m1])
+            # Underside closing faces so dark boughs have solid volume.
+            f.append([2 * n_seg + 1, r1, r0])
+        fol_off = _append_mesh_chunk(fol_verts_list, fol_faces_list, fol_off, v, np.asarray(f, dtype=np.int32))
+
+        # Snow mantle resting over the upper slope of each bough tier.
+        sv = np.zeros((2 * n_seg + 1, 3), dtype=np.float32)
+        sv[0] = [v[0, 0], v[0, 1], v[0, 2] + 0.040]
+        sv[1 : n_seg + 1, 0] = bx + (mid_r * 1.04) * np.cos(theta)
+        sv[1 : n_seg + 1, 1] = by + (mid_r * 1.04) * np.sin(theta)
+        sv[1 : n_seg + 1, 2] = base_z + tier_h * 0.51 + 0.034
+        snow_rim_r = rim_r * 0.89
+        sv[n_seg + 1 : 2 * n_seg + 1, 0] = bx + snow_rim_r * np.cos(theta)
+        sv[n_seg + 1 : 2 * n_seg + 1, 1] = by + snow_rim_r * np.sin(theta)
+        sv[n_seg + 1 : 2 * n_seg + 1, 2] = base_z + 0.07 * tier_h + 0.026 - 0.03 * tier_r * scallop
+
+        sf = []
+        for i in range(n_seg):
+            ni = (i + 1) % n_seg
+            m0, m1 = 1 + i, 1 + ni
+            r0, r1 = n_seg + 1 + i, n_seg + 1 + ni
+            sf.append([0, m0, m1])
+            sf.append([m0, r0, r1])
+            sf.append([m0, r1, m1])
+        snow_off = _append_mesh_chunk(snow_verts_list, snow_faces_list, snow_off, sv, np.asarray(sf, dtype=np.int32))
+
+    fol_mesh = (np.concatenate(fol_verts_list, axis=0), np.concatenate(fol_faces_list, axis=0))
+    snow_mesh = (np.concatenate(snow_verts_list, axis=0), np.concatenate(snow_faces_list, axis=0))
+    return trunk_mesh, fol_mesh, snow_mesh
+
+
+def _build_boulder_geometry(
+    cx: float,
+    cy: float,
+    ground_z: float,
+    radii: tuple[float, float, float],
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build one weathered half-buried alpine granite boulder mesh."""
+    rng = np.random.default_rng(seed)
+    n_lat, n_lon = 7, 12
+    phi = np.linspace(0.08, math.pi - 0.08, n_lat)
+    theta = np.linspace(0.0, 2.0 * math.pi, n_lon, endpoint=False)
+    pp, tt = np.meshgrid(phi, theta, indexing="ij")
+    sx = np.sin(pp) * np.cos(tt)
+    sy = np.sin(pp) * np.sin(tt)
+    sz = np.cos(pp)
+
+    # Low-frequency angular faceting for natural rock contours.
+    p1, p2, p3 = rng.uniform(0.0, 2.0 * math.pi, size=3)
+    disp = (
+        1.0
+        + 0.16 * np.sin(2.0 * tt + p1) * np.sin(pp)
+        + 0.12 * np.cos(3.0 * tt - 2.0 * pp + p2)
+        + 0.08 * np.sin(4.0 * pp + p3)
+    )
+    rx, ry, rz = radii
+    pts = np.stack([cx + rx * disp * sx, cy + ry * disp * sy, ground_z + 0.15 * rz + rz * disp * sz], axis=-1)
+    pts = pts.reshape(-1, 3)
+
+    top = np.array([[cx, cy, ground_z + 0.15 * rz + rz * 1.05]], dtype=np.float64)
+    bot = np.array([[cx, cy, ground_z + 0.15 * rz - rz * 0.95]], dtype=np.float64)
+    verts = np.concatenate([top, pts, bot], axis=0).astype(np.float32)
+    bot_idx = len(verts) - 1
+
+    faces = []
+    for j in range(n_lon):
+        nj = (j + 1) % n_lon
+        faces.append([0, 1 + j, 1 + nj])
+    for i in range(n_lat - 1):
+        for j in range(n_lon):
+            nj = (j + 1) % n_lon
+            a = 1 + i * n_lon + j
+            b = 1 + i * n_lon + nj
+            c = 1 + (i + 1) * n_lon + j
+            d = 1 + (i + 1) * n_lon + nj
+            faces.append([a, c, d])
+            faces.append([a, d, b])
+    last_row = 1 + (n_lat - 1) * n_lon
+    for j in range(n_lon):
+        nj = (j + 1) % n_lon
+        faces.append([last_row + j, bot_idx, last_row + nj])
+    return verts, np.asarray(faces, dtype=np.int32)
+
+
+def _author_mesh_prim(
+    stage: Any,
+    prim_path: str,
+    verts: np.ndarray,
+    faces: np.ndarray,
+    *,
+    normals: np.ndarray | None = None,
+    display_color: tuple[float, float, float] | None = None,
+    material: Any = None,
+) -> Any:
+    """Author a visual-only UsdGeom.Mesh prim with optional vertex normals and material."""
+    from pxr import Gf, UsdGeom, UsdShade, Vt
+
+    mesh = UsdGeom.Mesh.Define(stage, prim_path)
+    mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(verts, dtype=np.float32)))
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(faces), 3, dtype=np.int32)))
+    mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(np.ascontiguousarray(faces.reshape(-1), dtype=np.int32)))
+    mesh.CreateSubdivisionSchemeAttr("none")
+    if normals is not None:
+        mesh.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(normals, dtype=np.float32)))
+        mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+    if display_color is not None:
+        mesh.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(*display_color)]))
+    if material is not None:
+        UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+    return mesh.GetPrim()
+
+
+def spawn_snow_terrain(
+    prim_path: str,
+    cfg: SnowTerrainCfg,
+    translation: tuple[float, float, float] | None = None,
+    orientation: tuple[float, float, float, float] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Spawn a visual-only rolling winter snowfield, snow-laden evergreens, and alpine rocks."""
+    from pxr import Gf, Sdf, UsdGeom, UsdShade
+
+    stage = kwargs.get("stage")
+    if stage is None:
+        from isaaclab.sim.utils.stage import get_current_stage
+
+        stage = get_current_stage()
+
+    xform = UsdGeom.Xform.Define(stage, prim_path)
+    if translation is not None:
+        xform.AddTranslateOp().Set(Gf.Vec3d(*map(float, translation)))
+    if orientation is not None:
+        x, y, z, w = (float(v) for v in orientation)
+        xform.AddOrientOp().Set(Gf.Quatf(w, Gf.Vec3f(x, y, z)))
+    if not cfg.visible:
+        UsdGeom.Imageable(xform).MakeInvisible()
+
+    # Non-uniform grid: dense (~0.08 m) around the snow plot rim, stretching smoothly to terrain_extent.
+    n = max(32, int(cfg.grid_resolution))
+    u = np.linspace(-1.0, 1.0, n, dtype=np.float64)
+    coords = float(cfg.terrain_extent) * (0.18 * u + 0.82 * u * np.power(np.abs(u), 1.35))
+    xx, yy = np.meshgrid(coords, coords, indexing="ij")
+    zz = snow_terrain_height(
+        xx,
+        yy,
+        half_extent=cfg.bed_half_extent,
+        snow_thickness=cfg.snow_thickness,
+    )
+
+    # Central-difference smooth vertex normals.
+    eps = 0.04
+    dz_dx = (
+        snow_terrain_height(xx + eps, yy, half_extent=cfg.bed_half_extent, snow_thickness=cfg.snow_thickness)
+        - snow_terrain_height(xx - eps, yy, half_extent=cfg.bed_half_extent, snow_thickness=cfg.snow_thickness)
+    ) / (2.0 * eps)
+    dz_dy = (
+        snow_terrain_height(xx, yy + eps, half_extent=cfg.bed_half_extent, snow_thickness=cfg.snow_thickness)
+        - snow_terrain_height(xx, yy - eps, half_extent=cfg.bed_half_extent, snow_thickness=cfg.snow_thickness)
+    ) / (2.0 * eps)
+    normals = np.stack([-dz_dx, -dz_dy, np.ones_like(zz)], axis=-1)
+    normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
+
+    verts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+    idx = np.arange(n * n, dtype=np.int32).reshape(n, n)
+    t0 = np.stack([idx[:-1, :-1], idx[1:, :-1], idx[1:, 1:]], axis=-1).reshape(-1, 3)
+    t1 = np.stack([idx[:-1, :-1], idx[1:, 1:], idx[:-1, 1:]], axis=-1).reshape(-1, 3)
+    faces = np.concatenate([t0, t1], axis=0)
+
+    snow_mat = _create_snow_material(stage, f"{prim_path}/SnowMaterial")
+    _author_mesh_prim(
+        stage,
+        f"{prim_path}/SnowGround",
+        verts,
+        faces,
+        normals=normals.reshape(-1, 3),
+        display_color=SNOW_COLOR,
+        material=snow_mat,
+    )
+
+    def _simple_mat(mat_path: str, color: tuple[float, float, float], roughness: float) -> Any:
+        mat = UsdShade.Material.Define(stage, mat_path)
+        shader = UsdShade.Shader.Define(stage, f"{mat_path}/Shader")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*color))
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(roughness)
+        shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.0)
+        mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+        return mat
+
+    # Deterministic snow-laden alpine spruce treeline framing the clearing (keeping logos & camera clear).
+    tree_placements = [
+        # Left & right mid-field framing pines
+        (-2.6, -3.1, 2.3, 0.78),
+        (-0.8, -3.5, 2.0, 0.68),
+        (-3.6, -4.7, 3.1, 0.98),
+        (-1.6, -5.8, 2.8, 0.90),
+        (-2.5, 3.2, 2.4, 0.80),
+        (-0.7, 3.6, 1.9, 0.66),
+        (-3.9, 4.9, 3.2, 1.02),
+        (-1.4, 6.0, 2.9, 0.92),
+        # Background winter forest ridge (leaving a bright snow window directly behind IL3 & NVIDIA logos)
+        (-4.8, -2.5, 2.9, 0.92),
+        (-5.2, 2.6, 3.0, 0.95),
+        (-6.8, -4.2, 3.6, 1.12),
+        (-7.4, -1.6, 3.4, 1.05),
+        (-7.8, 1.5, 3.5, 1.08),
+        (-6.6, 4.6, 3.7, 1.15),
+        (-9.6, -6.2, 4.1, 1.25),
+        (-10.4, -3.0, 4.0, 1.20),
+        (-10.8, 0.2, 4.3, 1.28),
+        (-10.2, 3.5, 3.9, 1.18),
+        (-9.4, 6.8, 4.2, 1.26),
+        (-13.5, -5.2, 4.6, 1.38),
+        (-14.2, -0.8, 4.8, 1.42),
+        (-13.8, 4.4, 4.5, 1.35),
+    ]
+
+    trunk_v, trunk_f, trunk_off = [], [], 0
+    fol_v, fol_f, fol_off = [], [], 0
+    tsnow_v, tsnow_f, tsnow_off = [], [], 0
+    for idx_t, (tx, ty, th, tr) in enumerate(tree_placements):
+        gz = float(
+            snow_terrain_height(
+                np.array(tx),
+                np.array(ty),
+                half_extent=cfg.bed_half_extent,
+                snow_thickness=cfg.snow_thickness,
+            )
+        )
+        (tv, tf), (fv, ff), (sv, sf) = _build_pine_tree_geometry(tx, ty, gz, th, tr, seed=101 + idx_t * 37)
+        trunk_off = _append_mesh_chunk(trunk_v, trunk_f, trunk_off, tv, tf)
+        fol_off = _append_mesh_chunk(fol_v, fol_f, fol_off, fv, ff)
+        tsnow_off = _append_mesh_chunk(tsnow_v, tsnow_f, tsnow_off, sv, sf)
+
+    bark_mat = _simple_mat(f"{prim_path}/BarkMaterial", (0.14, 0.09, 0.06), roughness=0.92)
+    foliage_mat = _simple_mat(f"{prim_path}/PineNeedleMaterial", (0.045, 0.115, 0.065), roughness=0.86)
+    _author_mesh_prim(
+        stage,
+        f"{prim_path}/TreeTrunks",
+        np.concatenate(trunk_v, axis=0),
+        np.concatenate(trunk_f, axis=0),
+        display_color=(0.14, 0.09, 0.06),
+        material=bark_mat,
+    )
+    _author_mesh_prim(
+        stage,
+        f"{prim_path}/TreeFoliage",
+        np.concatenate(fol_v, axis=0),
+        np.concatenate(fol_f, axis=0),
+        display_color=(0.045, 0.115, 0.065),
+        material=foliage_mat,
+    )
+    _author_mesh_prim(
+        stage,
+        f"{prim_path}/TreeSnow",
+        np.concatenate(tsnow_v, axis=0),
+        np.concatenate(tsnow_f, axis=0),
+        display_color=SNOW_COLOR,
+        material=snow_mat,
+    )
+
+    # Half-buried weathered granite boulders nestled along the snowdrifts.
+    rock_placements = [
+        (-2.2, -2.15, (0.32, 0.24, 0.18)),
+        (-2.9, 2.35, (0.38, 0.28, 0.22)),
+        (-0.4, -2.55, (0.26, 0.22, 0.15)),
+        (-0.9, 2.65, (0.30, 0.24, 0.17)),
+        (-4.4, -3.5, (0.55, 0.42, 0.30)),
+        (-4.8, 3.8, (0.50, 0.38, 0.28)),
+        (-5.8, -0.6, (0.42, 0.34, 0.24)),
+        (-6.2, 2.1, (0.48, 0.36, 0.26)),
+    ]
+    rock_v, rock_f, rock_off = [], [], 0
+    for idx_r, (rx, ry, rdim) in enumerate(rock_placements):
+        gz = float(
+            snow_terrain_height(
+                np.array(rx),
+                np.array(ry),
+                half_extent=cfg.bed_half_extent,
+                snow_thickness=cfg.snow_thickness,
+            )
+        )
+        rv, rf = _build_boulder_geometry(rx, ry, gz, rdim, seed=503 + idx_r * 29)
+        rock_off = _append_mesh_chunk(rock_v, rock_f, rock_off, rv, rf)
+
+    rock_mat = _simple_mat(f"{prim_path}/GraniteMaterial", (0.26, 0.29, 0.33), roughness=0.88)
+    rock_verts_all = np.concatenate(rock_v, axis=0)
+    rock_faces_all = np.concatenate(rock_f, axis=0)
+    rock_normals = np.zeros_like(rock_verts_all, dtype=np.float64)
+    tri_v0 = rock_verts_all[rock_faces_all[:, 0]]
+    tri_v1 = rock_verts_all[rock_faces_all[:, 1]]
+    tri_v2 = rock_verts_all[rock_faces_all[:, 2]]
+    fn = np.cross(tri_v1 - tri_v0, tri_v2 - tri_v0)
+    for corner in range(3):
+        np.add.at(rock_normals, rock_faces_all[:, corner], fn)
+    rn_len = np.linalg.norm(rock_normals, axis=-1, keepdims=True)
+    rock_normals = np.divide(rock_normals, np.maximum(rn_len, 1e-8))
+    _author_mesh_prim(
+        stage,
+        f"{prim_path}/Boulders",
+        rock_verts_all,
+        rock_faces_all,
+        normals=rock_normals.astype(np.float32),
+        display_color=(0.26, 0.29, 0.33),
+        material=rock_mat,
+    )
+    return xform.GetPrim()
+
+
+@configclass
+class SnowTerrainCfg(SpawnerCfg):
+    """Configuration for spawning the visual-only winter alpine terrain surrounding the snow plot."""
+
+    func: Any = spawn_snow_terrain
+    bed_half_extent: float = DEFAULT_BED_HALF_EXTENT
+    snow_thickness: float = DEFAULT_SNOW_THICKNESS
+    terrain_extent: float = 34.0
+    grid_resolution: int = 160
     copy_from_source: bool = False
 
 
@@ -783,6 +1254,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=60,
         help="Save a frame every N steps when --capture-dir is set.",
     )
+    parser.add_argument(
+        "--video_path",
+        "--video-path",
+        dest="video_path",
+        type=str,
+        default=None,
+        help="Optional MP4 file path to record via ffmpeg from the active visualizer.",
+    )
+    parser.add_argument(
+        "--video_fps",
+        "--video-fps",
+        dest="video_fps",
+        type=int,
+        default=30,
+        help="Output frame rate (FPS) when --video_path is set.",
+    )
     add_launcher_args(parser)
     parser.set_defaults(visualizer=["newton_rtx"])
     return parser
@@ -1294,25 +1781,20 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
     class SnowAngelSceneCfg(InteractiveSceneCfg):
         """Coupled supine Agile One S, MPM snow bed, studio lighting, and 3D branding."""
 
-        # Matte dark winter-slate studio floor surrounding the snow bed (no checkerboard).
-        backdrop_ground = AssetBaseCfg(
-            prim_path="/World/PresentationGround",
-            spawn=sim_utils.CuboidCfg(
-                size=(24.0, 24.0, 0.04),
-                visual_material=sim_utils.PreviewSurfaceCfg(
-                    diffuse_color=(0.07, 0.10, 0.15),
-                    roughness=0.92,
-                    metallic=0.02,
-                ),
+        # Seamless rolling winter snowfield, snow-laden alpine evergreens, and boulders around the snow plot.
+        winter_terrain = AssetBaseCfg(
+            prim_path="/World/SnowTerrain",
+            spawn=SnowTerrainCfg(
+                bed_half_extent=half_extent,
+                snow_thickness=snow_thickness,
             ),
-            init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, -0.06)),
         )
 
         # Shared kinematic collider slab supporting both the robot and the MPM snow bed.
         mpm_ground = RigidObjectCfg(
             prim_path="{ENV_REGEX_NS}/MPMGround",
             spawn=sim_utils.CuboidCfg(
-                size=(2.0 * half_extent + 0.18, 2.0 * half_extent + 0.18, 0.10),
+                size=(2.0 * half_extent + 0.02, 2.0 * half_extent + 0.02, 0.10),
                 rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(
                     rigid_body_enabled=True,
                     kinematic_enabled=True,
@@ -1323,9 +1805,9 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                     dynamic_friction=0.75,
                 ),
                 visual_material=sim_utils.PreviewSurfaceCfg(
-                    diffuse_color=(0.14, 0.19, 0.26),
-                    roughness=0.85,
-                    metallic=0.05,
+                    diffuse_color=(0.86, 0.91, 0.97),
+                    roughness=0.92,
+                    metallic=0.0,
                 ),
             ),
             init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, -0.05)),
@@ -1639,6 +2121,15 @@ def main() -> None:
         if capture_dir is not None:
             capture_dir.mkdir(parents=True, exist_ok=True)
         capture_every = max(1, int(args_cli.capture_every))
+        video_path = Path(args_cli.video_path).expanduser().resolve() if args_cli.video_path else None
+        video_fps = max(1, int(args_cli.video_fps))
+        video_every = max(1, round(FPS / float(video_fps)))
+        ffmpeg_proc: subprocess.Popen[bytes] | None = None
+        video_frames_written = 0
+        if video_path is not None:
+            if shutil.which("ffmpeg") is None:
+                raise RuntimeError("--video_path requires `ffmpeg` on PATH.")
+            video_path.parent.mkdir(parents=True, exist_ok=True)
 
         def _perform_live_reset() -> None:
             nonlocal sim_time
@@ -1695,16 +2186,73 @@ def main() -> None:
                 if sim.is_rendering:
                     sim.render()
 
-                if capture_dir is not None and (step_count == 1 or step_count % capture_every == 0):
+                want_png = capture_dir is not None and (step_count == 1 or step_count % capture_every == 0)
+                want_video = video_path is not None and (step_count == 1 or step_count % video_every == 0)
+                if want_png or want_video:
                     for viz in getattr(sim, "visualizers", ()):
                         if hasattr(viz, "render_rgb_array"):
                             rgb = viz.render_rgb_array()
                             if rgb is not None:
-                                from PIL import Image
+                                frame = np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8)[..., :3])
+                                if want_png and capture_dir is not None:
+                                    from PIL import Image
 
-                                out_path = capture_dir / f"frame_{step_count:04d}.png"
-                                Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(out_path)
+                                    out_path = capture_dir / f"frame_{step_count:04d}.png"
+                                    Image.fromarray(frame).save(out_path)
+                                if want_video and video_path is not None:
+                                    if ffmpeg_proc is None:
+                                        h, w = frame.shape[:2]
+                                        ffmpeg_proc = subprocess.Popen(
+                                            [
+                                                "ffmpeg",
+                                                "-y",
+                                                "-f",
+                                                "rawvideo",
+                                                "-vcodec",
+                                                "rawvideo",
+                                                "-pix_fmt",
+                                                "rgb24",
+                                                "-s",
+                                                f"{w}x{h}",
+                                                "-r",
+                                                str(video_fps),
+                                                "-i",
+                                                "-",
+                                                "-an",
+                                                "-c:v",
+                                                "libx264",
+                                                "-pix_fmt",
+                                                "yuv420p",
+                                                "-crf",
+                                                "18",
+                                                "-preset",
+                                                "slow",
+                                                "-movflags",
+                                                "+faststart",
+                                                str(video_path),
+                                            ],
+                                            stdin=subprocess.PIPE,
+                                            stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.PIPE,
+                                        )
+                                    assert ffmpeg_proc.stdin is not None
+                                    ffmpeg_proc.stdin.write(frame.tobytes())
+                                    video_frames_written += 1
                             break
+
+        if ffmpeg_proc is not None:
+            if ffmpeg_proc.stdin is not None:
+                ffmpeg_proc.stdin.close()
+            stderr_out = ffmpeg_proc.stderr.read().decode("utf-8", errors="replace") if ffmpeg_proc.stderr else ""
+            ret = ffmpeg_proc.wait()
+            if ret != 0:
+                raise RuntimeError(f"ffmpeg failed with exit code {ret}: {stderr_out[-400:]}")
+            logger.info(
+                "Saved %d-frame snow-angel video (%d FPS) to %s",
+                video_frames_written,
+                video_fps,
+                video_path,
+            )
 
         final_stats = controller.get_stats()
         logger.info(
