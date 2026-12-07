@@ -62,7 +62,7 @@ PARTICLES_PER_VOXEL_AXIS = DEFAULT_PARTICLES_PER_CELL
 DEFAULT_VOXEL_SIZE = 0.036
 DEFAULT_SNOW_THICKNESS = 0.15
 DEFAULT_BED_HALF_EXTENT = 1.38
-DEFAULT_GRAINS_PER_PARTICLE = 5
+DEFAULT_GRAINS_PER_PARTICLE = 8
 DEFAULT_COLLIDER_BASIS = "pic256"
 
 ROBOT_PATTERN = r"/World/envs/env_.*/Robot"
@@ -76,7 +76,7 @@ SNOW_COLOR = (0.96, 0.98, 1.00)
 # Newton implicit-MPM hardening scales yield_pressure and yield_stress by sinh(-hardening * log(Jp)),
 # so particles must start below Jp = 1.0 (as in Newton example_mpm_snow_ball) to avoid zero initial
 # yield strength and cohesionless foam.
-SNOW_DENSITY = 550.0
+SNOW_DENSITY = 520.0
 SNOW_INITIAL_JP = 0.90
 
 # Supine orientation (x, y, z, w): Ry(-pi/2) rotates standing +X (face) -> +Z (up) and +Z (head) -> -X.
@@ -983,7 +983,16 @@ class AdaptiveMPMController:
         return cap
 
     def attach(self) -> None:
-        """Snapshot the pristine initial snow bed and enable adaptive particle sleeping."""
+        """Project any particles overlapping the robot at spawn, snapshot pristine snow, and enable sleeping."""
+        if self._solver is not None and hasattr(self._solver, "project_outside"):
+            mpm_state = self._mpm_entry_state()
+            if mpm_state is not None:
+                self._solver.project_outside(mpm_state, mpm_state, 1.0 / FPS)
+                for candidate in (self._backend.state_0, self._backend.state_1):
+                    if candidate is not None and getattr(candidate, "particle_q", None) is not None:
+                        candidate.particle_q.assign(mpm_state.particle_q)
+                if getattr(self._solver, "grains", None) is not None and hasattr(self._solver, "_resample_snow_grains"):
+                    self._solver._resample_snow_grains(mpm_state)
         state_0 = self._backend.state_0
         if state_0 is not None and getattr(state_0, "particle_q", None) is not None:
             self._initial_particle_q = self._clone_array(state_0.particle_q)
@@ -1449,7 +1458,7 @@ class SnowGrainRenderer:
         *,
         model: Any,
         mpm_solver: Any,
-        radius_overlap: float = 1.58,
+        radius_overlap: float = 1.18,
     ) -> None:
         if getattr(mpm_solver, "grains", None) is None:
             raise ValueError("SnowGrainRenderer requires an MPM solver with passive grains enabled.")
@@ -1591,8 +1600,8 @@ def _enable_visual_mesh_mpm_colliders(
     model: Any,
     *,
     body_substring: str = "Robot",
-    collider_margin: float = 0.002,
-    collider_friction: float = 0.50,
+    collider_margin: float = 0.003,
+    collider_friction: float = 0.15,
 ) -> tuple[int, int]:
     """Switch MPM particle collisions on matching robot bodies to their exact visual meshes.
 
@@ -1676,6 +1685,7 @@ def _make_mpm_solver_cfg(
         "strain_basis": "P0",
         "velocity_basis": "Q1",
         "collider_basis": collider_basis,
+        "collider_normal_from_sdf_gradient": True,
         "collider_velocity_mode": "forward",
         "air_drag": 0.02,
         "project_outside_colliders": False,
@@ -1710,6 +1720,7 @@ def _make_mpm_solver_cfg(
                 wp.copy(self._grain_previous.particle_q, state_in.particle_q)
                 wp.copy(self._grain_previous.mpm.particle_transform, state_in.mpm.particle_transform)
             super().step(state_in, state_out, control, contacts, dt)
+            self.project_outside(state_out, state_out, dt)
             if self.grains is not None:
                 self.update_particle_frames(self._grain_previous, state_out, dt)
                 self.update_render_grains(self._grain_previous, state_out, self.grains, dt)
@@ -1875,6 +1886,10 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
         sim_utils.UsdPhysicsCollisionCfg(collision_enabled=True),
         NewtonCollisionCfg(contact_margin=particle_spacing, contact_gap=0.0),
     ]
+    ground_collision_props = [
+        sim_utils.UsdPhysicsCollisionCfg(collision_enabled=True),
+        NewtonCollisionCfg(contact_margin=0.0, contact_gap=0.0),
+    ]
 
     if robot_path.suffix.lower() == ".urdf":
         robot_spawn: Any = sim_utils.UrdfFileCfg(
@@ -1924,7 +1939,7 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                     rigid_body_enabled=True,
                     kinematic_enabled=True,
                 ),
-                collision_props=collision_props,
+                collision_props=ground_collision_props,
                 physics_material=UsdPhysicsRigidBodyMaterialCfg(
                     static_friction=0.85,
                     dynamic_friction=0.75,
@@ -2013,15 +2028,15 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                 jitter=jitter_width,
                 material=MPMParticleMaterialCfg(
                     density=SNOW_DENSITY,
-                    young_modulus=3.0e5,
+                    young_modulus=2.8e5,
                     poisson_ratio=0.15,
                     friction=0.55,
                     damping=0.04,
-                    yield_pressure=2.5e3,
-                    tensile_yield_ratio=0.30,
-                    yield_stress=350.0,
-                    hardening=2.5,
-                    softening_rate=0.05,
+                    yield_pressure=2.4e3,
+                    tensile_yield_ratio=0.08,
+                    yield_stress=140.0,
+                    hardening=2.4,
+                    softening_rate=0.08,
                     dilatancy=0.0,
                     viscosity=0.0,
                 ),

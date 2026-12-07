@@ -517,4 +517,4 @@ def test_visual_mesh_mpm_colliders_and_cli_defaults(demo):
     args = demo.build_parser().parse_args([])
     assert args.particles_per_cell == demo.DEFAULT_PARTICLES_PER_CELL == 3.0
     assert args.collider_basis == demo.DEFAULT_COLLIDER_BASIS == "pic256"
-    assert args.grains_per_particle == demo.DEFAULT_GRAINS_PER_PARTICLE == 5
+    assert args.grains_per_particle == demo.DEFAULT_GRAINS_PER_PARTICLE == 8
