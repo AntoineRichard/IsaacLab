@@ -537,4 +537,4 @@ def test_visual_mesh_mpm_colliders_and_cli_defaults(demo):
     assert args.collider_basis == demo.DEFAULT_COLLIDER_BASIS
     assert args.sweep_cycles == 0
     assert args.video_path is None
-    assert args.video_fps == 60
+    assert args.video_fps == 30
