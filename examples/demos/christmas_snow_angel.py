@@ -70,8 +70,12 @@ SNOW_ENTRY = "snow"
 
 # Crisp bright snow color matching the winter palette.
 SNOW_COLOR = (0.96, 0.98, 1.00)
-# Snow rheology: compressible cohesive snow that carves cleanly and holds crisp imprints.
-SNOW_DENSITY = 320.0
+# Snow rheology: weighty, compressible cohesive snow that packs down cleanly under the limbs.
+# Newton implicit-MPM hardening scales yield_pressure and yield_stress by sinh(-hardening * log(Jp)),
+# so particles must start below Jp = 1.0 (as in Newton example_mpm_snow_ball) to avoid zero initial
+# yield strength and cohesionless foam.
+SNOW_DENSITY = 550.0
+SNOW_INITIAL_JP = 0.90
 
 # Supine orientation (x, y, z, w): Ry(-pi/2) rotates standing +X (face) -> +Z (up) and +Z (head) -> -X.
 SUPINE_ROOT_ROT: tuple[float, float, float, float] = (
@@ -251,8 +255,9 @@ def snow_terrain_height(
     y_arr = np.asarray(y, dtype=np.float64)
     d = np.maximum(np.abs(x_arr) - half_extent, np.abs(y_arr) - half_extent)
 
-    # Smooth rim ramp from cavity (-0.02 m) up flush with the grain top (+0.005 m) so no step/shadow appears.
-    rim_blend = _smoothstep(-0.10, 0.02, d)
+    # Smooth rim ramp inside the plot margin (-0.14..-0.02 m) so the terrain is already flush with
+    # the undisturbed snow surface before d = 0, sealing any dark hairline along the front edge.
+    rim_blend = _smoothstep(-0.14, -0.02, d)
     base_z = -0.02 + (snow_thickness + 0.005 + 0.02) * rim_blend
 
     # Gentle wind-sculpted near-field snowdrifts just outside the plot.
@@ -946,6 +951,19 @@ class AdaptiveMPMController:
 
         reset_mpm_solver_state(self._backend)
 
+    def _initialize_snow_hardening_state(self) -> None:
+        """Seed particle_Jp below 1.0 so Newton Cam-Clay hardening starts with cohesive yield strength."""
+        candidates = [self._backend.state_0, self._backend.state_1, self._mpm_entry_state()]
+        seen: set[int] = set()
+        for state in candidates:
+            if state is None or id(state) in seen:
+                continue
+            seen.add(id(state))
+            mpm_state = getattr(state, "mpm", None)
+            jp = getattr(mpm_state, "particle_Jp", None)
+            if jp is not None:
+                jp.fill_(SNOW_INITIAL_JP)
+
     def _mpm_entry_state(self) -> Any:
         """Return the MPM sub-solver state (syncing coupled entry state when using a coupler)."""
         root_solver = getattr(self._backend, "solver", None)
@@ -967,6 +985,7 @@ class AdaptiveMPMController:
         state_0 = self._backend.state_0
         if state_0 is not None and getattr(state_0, "particle_q", None) is not None:
             self._initial_particle_q = self._clone_array(state_0.particle_q)
+        self._initialize_snow_hardening_state()
 
         if self._adaptive_enabled and self._solver is not None:
             self._solver.set_particle_sleeping(
@@ -1104,6 +1123,7 @@ class AdaptiveMPMController:
                     candidate.particle_qd.zero_()
 
         self._reset_solver_history()
+        self._initialize_snow_hardening_state()
 
         # ParticleActivity.reset() wakes all particles for the post-reset settle grace period,
         # so expand any tightened working set back to full backing capacity before stepping.
@@ -1566,7 +1586,7 @@ def _make_mpm_solver_cfg(
         "velocity_basis": "Q1",
         "collider_basis": "Q1",
         "collider_velocity_mode": "forward",
-        "air_drag": 0.4,
+        "air_drag": 0.02,
         "project_outside_colliders": False,
         "separate_worlds": True,
     }
@@ -1605,11 +1625,14 @@ def _make_mpm_solver_cfg(
 
         def reset(self, state, world_mask=None, flags=None):
             super().reset(state, world_mask=world_mask, flags=flags)
-            if self.grains is None:
-                return
             if flags is not None and not (flags & (StateFlags.PARTICLE_Q | StateFlags.PARTICLE_QD)):
                 return
-            self._resample_snow_grains(state)
+            mpm_state = getattr(state, "mpm", None)
+            jp = getattr(mpm_state, "particle_Jp", None)
+            if jp is not None:
+                jp.fill_(SNOW_INITIAL_JP)
+            if self.grains is not None:
+                self._resample_snow_grains(state)
 
         def _resample_snow_grains(self, state):
             wp.launch(
@@ -1770,8 +1793,9 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
         )
 
     # Center head (-0.42 m from pelvis) and feet (+0.78 m from pelvis) around x = 0,
-    # nestled cleanly into the snow surface so arms and legs carve deep sculpted ridges.
-    robot_init_pos = (-0.12, 0.0, snow_thickness + 0.025)
+    # with the lower half of the torso and limbs seated deeply into the snow bed while
+    # keeping the upper profile clear so multi-cycle sweeps carve crisp wings without burial.
+    robot_init_pos = (-0.12, 0.0, snow_thickness + 0.070)
 
     # Rotate logos upright around Z (x, y, z, w) so they face CAMERA_EYE cleanly without occlusion.
     _logo_yaw = math.radians(78.0)
@@ -1805,7 +1829,7 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                     dynamic_friction=0.75,
                 ),
                 visual_material=sim_utils.PreviewSurfaceCfg(
-                    diffuse_color=(0.86, 0.91, 0.97),
+                    diffuse_color=(0.95, 0.97, 1.00),
                     roughness=0.92,
                     metallic=0.0,
                 ),
@@ -1888,15 +1912,16 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                 jitter=jitter_width,
                 material=MPMParticleMaterialCfg(
                     density=SNOW_DENSITY,
-                    young_modulus=1.2e6,
-                    poisson_ratio=0.25,
+                    young_modulus=3.0e5,
+                    poisson_ratio=0.15,
                     friction=0.55,
-                    damping=0.025,
-                    yield_pressure=1.2e5,
-                    tensile_yield_ratio=0.15,
-                    yield_stress=1.6e3,
-                    hardening=6.0,
-                    dilatancy=0.4,
+                    damping=0.04,
+                    yield_pressure=2.5e3,
+                    tensile_yield_ratio=0.30,
+                    yield_stress=350.0,
+                    hardening=2.5,
+                    softening_rate=0.05,
+                    dilatancy=0.0,
                     viscosity=0.0,
                 ),
                 visual_color=SNOW_COLOR,

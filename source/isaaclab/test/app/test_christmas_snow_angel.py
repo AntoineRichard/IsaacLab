@@ -243,10 +243,14 @@ def test_adaptive_mpm_controller_coupled_lifecycle_reset_and_fallback(demo, monk
         def zero_(self) -> None:
             self.data.fill(0.0)
 
+        def fill_(self, value: float) -> None:
+            self.data.fill(value)
+
     class _FakeState:
         def __init__(self, n: int):
             self.particle_q = _FakeArray(np.arange(n * 3, dtype=np.float32).reshape(n, 3))
             self.particle_qd = _FakeArray(np.ones((n, 3), dtype=np.float32))
+            self.mpm = SimpleNamespace(particle_Jp=_FakeArray(np.ones(n, dtype=np.float32)))
 
     class _FakeCoupler:
         def __init__(self, mpm_state: _FakeState):
@@ -312,14 +316,20 @@ def test_adaptive_mpm_controller_coupled_lifecycle_reset_and_fallback(demo, monk
         adaptive_enabled=True,
     )
     ctrl.attach()
+    assert np.allclose(backend.state_0.mpm.particle_Jp.data, demo.SNOW_INITIAL_JP)
+    assert np.allclose(backend.solver.mpm_state.mpm.particle_Jp.data, demo.SNOW_INITIAL_JP)
     assert len(solver.sleeping_calls) == 1
     assert solver.sleeping_calls[0]["enable"] is True
     assert ctrl.check_and_recover_overflow() is False  # no working set installed yet
 
-    # Reset before tightening must still restore particles and solver history without calling set_particle_working_set.
+    # Reset before tightening must restore particles, solver history, and initial Jp without tightening.
     backend.state_0.particle_q.data += 2.0
+    backend.state_0.mpm.particle_Jp.fill_(0.55)
+    backend.solver.mpm_state.mpm.particle_Jp.fill_(0.55)
     ctrl.reset_snow()
     assert np.allclose(backend.state_0.particle_q.data, initial_q)
+    assert np.allclose(backend.state_0.mpm.particle_Jp.data, demo.SNOW_INITIAL_JP)
+    assert np.allclose(backend.solver.mpm_state.mpm.particle_Jp.data, demo.SNOW_INITIAL_JP)
     assert solver.working_set_calls == []
 
     # Simulate 25% active (awake + support), 75% sleeping -> tighten through coupled entry state.
