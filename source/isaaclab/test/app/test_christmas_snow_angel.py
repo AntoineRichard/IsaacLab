@@ -41,10 +41,10 @@ def test_logo_archive_integrity(demo):
     """Both snow-globe logo meshes must exist, match manifest metadata, and be bottom-grounded."""
     meta = json.loads((ASSETS_DIR / "logos.json").read_text(encoding="utf-8"))
     parts_by_name = {part["name"]: part for part in meta["parts"]}
-    assert set(parts_by_name) == {"IL3", "NVIDIAEye"}
+    assert set(parts_by_name) == {"IsaacLab3", "NVIDIAEye"}
 
     meshes = demo.load_logo_meshes(ASSETS_DIR)
-    assert set(meshes) == {"IL3", "NVIDIAEye"}
+    assert set(meshes) == {"IsaacLab3", "NVIDIAEye"}
 
     for name, part in parts_by_name.items():
         verts = meshes[name]["vertices"]
@@ -64,8 +64,8 @@ def test_spawn_logo_mesh_is_visual_only(demo):
     quat_xyzw = (0.0, 0.0, math.sin(0.5 * yaw), math.cos(0.5 * yaw))
 
     il3_prim = demo.spawn_logo_mesh(
-        "/World/Logos/IL3",
-        demo.LogoMeshCfg(part_name="IL3", scale=10.0, asset_dir=ASSETS_DIR),
+        "/World/Logos/IsaacLab3",
+        demo.LogoMeshCfg(part_name="IsaacLab3", scale=10.0, asset_dir=ASSETS_DIR),
         translation=(0.1, -0.2, 0.14),
         orientation=quat_xyzw,
         stage=stage,
@@ -78,7 +78,7 @@ def test_spawn_logo_mesh_is_visual_only(demo):
     )
 
     assert il3_prim.IsValid() and nv_prim.IsValid()
-    assert stage.GetPrimAtPath("/World/Logos/IL3/geometry").IsA(UsdGeom.Mesh)
+    assert stage.GetPrimAtPath("/World/Logos/IsaacLab3/geometry").IsA(UsdGeom.Mesh)
     assert stage.GetPrimAtPath("/World/Logos/NVIDIAEye/geometry").IsA(UsdGeom.Mesh)
 
     # Verify (x, y, z, w) -> Gf.Quatf(w, (x, y, z)) conversion.
@@ -97,7 +97,7 @@ def test_spawn_logo_mesh_is_visual_only(demo):
         assert not prim.HasAPI(UsdPhysics.RigidBodyAPI)
         assert not prim.HasAPI(UsdPhysics.ArticulationRootAPI)
 
-    for path in ("/World/Logos/IL3/geometry", "/World/Logos/NVIDIAEye/geometry"):
+    for path in ("/World/Logos/IsaacLab3/geometry", "/World/Logos/NVIDIAEye/geometry"):
         binding = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath(path))
         assert binding.GetDirectBinding().GetMaterial().GetPrim().IsValid()
 
@@ -140,6 +140,10 @@ def test_choreography_phase_progression(demo):
 
     hold = demo.choreography_status(1.0 + 3 * 2.4 + 0.25, cfg)
     assert hold.phase == "hold" and hold.cycle_index == 3
+
+    cont_cfg = demo.ChoreographyCfg(settle_s=0.25, sweep_period_s=2.4, continuous=True)
+    cont_late = demo.choreography_status(0.25 + 5.5 * 2.4, cont_cfg)
+    assert cont_late.phase == "sweep" and cont_late.cycle_index == 6
 
 
 def test_choreography_joint_symmetry_limits_and_smoothness(demo):

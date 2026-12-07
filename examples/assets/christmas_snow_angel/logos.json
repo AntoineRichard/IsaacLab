@@ -1,15 +1,15 @@
 {
   "units": "metres",
   "up_axis": "Z",
-  "source_artifact": "il3-matterhorn.glb",
+  "source_artifact": "NVIDIASans_Bd.ttf (IsaacLab3) + il3-matterhorn.glb (NVIDIAEye)",
   "source_sha256": "710b2ba3c370839e6675727935bbc9608a563362831dc122deb9c8f145d1d46b",
   "coordinates": "Recentered per part: XY midpoint at (0, 0), bottom at z = 0, upright in XZ plane.",
   "colors": "Original linear RGB float baseColorFactor values from the approved glTF materials.",
   "parts": [
     {
-      "name": "IL3",
-      "vertices": 3270,
-      "triangles": 6528,
+      "name": "IsaacLab3",
+      "vertices": 4360,
+      "triangles": 8700,
       "watertight": true,
       "color": [
         0.0035010159481316805,
@@ -17,9 +17,9 @@
         0.004400849808007479
       ],
       "extents_m": [
-        0.047027863562107086,
-        0.005480000749230385,
-        0.024479996412992477
+        0.15723808109760284,
+        0.006800000090152025,
+        0.02500000037252903
       ]
     },
     {

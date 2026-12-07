@@ -60,13 +60,15 @@ FPS = 60.0
 DEFAULT_PARTICLES_PER_CELL = 3.0
 PARTICLES_PER_VOXEL_AXIS = DEFAULT_PARTICLES_PER_CELL
 DEFAULT_VOXEL_SIZE = 0.036
-DEFAULT_SNOW_THICKNESS = 0.15
-DEFAULT_BED_HALF_EXTENT = 1.38
+DEFAULT_SNOW_THICKNESS = 0.21
+DEFAULT_BED_HALF_EXTENT_X = 1.06
+DEFAULT_BED_HALF_EXTENT_Y = 1.26
+DEFAULT_BED_HALF_EXTENT = DEFAULT_BED_HALF_EXTENT_Y
 DEFAULT_GRAINS_PER_PARTICLE = 8
 DEFAULT_COLLIDER_BASIS = "pic256"
 
 ROBOT_PATTERN = r"/World/envs/env_.*/Robot"
-MPM_GROUND_PATTERN = r"/World/envs/env_.*/MPMGround"
+MPM_GROUND_PATTERN = r"/World/envs/env_.*/MPMGround.*"
 RIGID_ENTRY = "robot"
 SNOW_ENTRY = "snow"
 
@@ -145,8 +147,8 @@ SUPINE_REST_POSE: dict[str, float] = {
     "head_pitch_joint": 0.0,
 }
 
-CAMERA_EYE = (2.15, -0.42, 1.78)
-CAMERA_TARGET = (-0.38, 0.0, 0.24)
+CAMERA_EYE = (1.92, -0.34, 1.72)
+CAMERA_TARGET = (-0.30, 0.0, 0.28)
 
 _OVERFLOW_RE = re.compile(r"requires\s+(\d+)\s+slots")
 
@@ -227,7 +229,7 @@ class LogoMeshCfg(SpawnerCfg):
     """Configuration for spawning one visual-only 3D logo mesh on a USD stage."""
 
     func: Any = spawn_logo_mesh
-    part_name: str = "IL3"
+    part_name: str = "IsaacLab3"
     scale: float = 12.0
     asset_dir: Path = ASSETS_DIR
     copy_from_source: bool = False
@@ -243,19 +245,23 @@ def snow_terrain_height(
     y: np.ndarray,
     *,
     half_extent: float = DEFAULT_BED_HALF_EXTENT,
+    half_extent_x: float | None = None,
+    half_extent_y: float | None = None,
     snow_thickness: float = DEFAULT_SNOW_THICKNESS,
 ) -> np.ndarray:
     """Evaluate the continuous rolling winter terrain heightfield surrounding the MPM snow plot.
 
-    Inside the dynamic snow plot ``(|x|, |y| < half_extent)`` the terrain stays depressed below
-    ``z = 0`` so it never protrudes through carved snow-angel imprints. Along the plot perimeter
-    it rises smoothly to ``snow_thickness`` so the dynamic snow bed blends seamlessly into
-    surrounding wind-sculpted snowdrifts and rolling alpine hills, while keeping the camera
-    foreground corridor unobstructed.
+    Inside the dynamic snow plot ``(|x| < half_extent_x, |y| < half_extent_y)`` the terrain stays
+    depressed below ``z = 0`` so it never protrudes through carved snow-angel imprints. Along the
+    plot perimeter it rises smoothly to ``snow_thickness`` so the dynamic snow bed blends
+    seamlessly into surrounding wind-sculpted snowdrifts and rolling alpine hills, while keeping
+    the camera foreground corridor unobstructed.
     """
+    hx = float(half_extent if half_extent_x is None else half_extent_x)
+    hy = float(half_extent if half_extent_y is None else half_extent_y)
     x_arr = np.asarray(x, dtype=np.float64)
     y_arr = np.asarray(y, dtype=np.float64)
-    d = np.maximum(np.abs(x_arr) - half_extent, np.abs(y_arr) - half_extent)
+    d = np.maximum(np.abs(x_arr) - hx, np.abs(y_arr) - hy)
 
     # Smooth rim ramp inside the plot margin (-0.14..-0.035 m) so the terrain is already flush with
     # the undisturbed snow surface well before d = 0, sealing any dark hairline along the edges/corners.
@@ -524,22 +530,25 @@ def spawn_snow_terrain(
     u = np.linspace(-1.0, 1.0, n, dtype=np.float64)
     coords = float(cfg.terrain_extent) * (0.18 * u + 0.82 * u * np.power(np.abs(u), 1.35))
     xx, yy = np.meshgrid(coords, coords, indexing="ij")
+    hx = cfg.bed_half_extent if cfg.bed_half_extent_x is None else cfg.bed_half_extent_x
+    hy = cfg.bed_half_extent if cfg.bed_half_extent_y is None else cfg.bed_half_extent_y
     zz = snow_terrain_height(
         xx,
         yy,
-        half_extent=cfg.bed_half_extent,
+        half_extent_x=hx,
+        half_extent_y=hy,
         snow_thickness=cfg.snow_thickness,
     )
 
     # Central-difference smooth vertex normals.
     eps = 0.04
     dz_dx = (
-        snow_terrain_height(xx + eps, yy, half_extent=cfg.bed_half_extent, snow_thickness=cfg.snow_thickness)
-        - snow_terrain_height(xx - eps, yy, half_extent=cfg.bed_half_extent, snow_thickness=cfg.snow_thickness)
+        snow_terrain_height(xx + eps, yy, half_extent_x=hx, half_extent_y=hy, snow_thickness=cfg.snow_thickness)
+        - snow_terrain_height(xx - eps, yy, half_extent_x=hx, half_extent_y=hy, snow_thickness=cfg.snow_thickness)
     ) / (2.0 * eps)
     dz_dy = (
-        snow_terrain_height(xx, yy + eps, half_extent=cfg.bed_half_extent, snow_thickness=cfg.snow_thickness)
-        - snow_terrain_height(xx, yy - eps, half_extent=cfg.bed_half_extent, snow_thickness=cfg.snow_thickness)
+        snow_terrain_height(xx, yy + eps, half_extent_x=hx, half_extent_y=hy, snow_thickness=cfg.snow_thickness)
+        - snow_terrain_height(xx, yy - eps, half_extent_x=hx, half_extent_y=hy, snow_thickness=cfg.snow_thickness)
     ) / (2.0 * eps)
     normals = np.stack([-dz_dx, -dz_dy, np.ones_like(zz)], axis=-1)
     normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
@@ -582,7 +591,7 @@ def spawn_snow_terrain(
         (-0.7, 3.6, 1.9, 0.66),
         (-3.9, 4.9, 3.2, 1.02),
         (-1.4, 6.0, 2.9, 0.92),
-        # Background winter forest ridge (leaving a bright snow window directly behind IL3 & NVIDIA logos)
+        # Background winter forest ridge (leaving a bright snow window directly behind IsaacLab3 & NVIDIA logos)
         (-4.8, -2.5, 2.9, 0.92),
         (-5.2, 2.6, 3.0, 0.95),
         (-6.8, -4.2, 3.6, 1.12),
@@ -607,7 +616,8 @@ def spawn_snow_terrain(
             snow_terrain_height(
                 np.array(tx),
                 np.array(ty),
-                half_extent=cfg.bed_half_extent,
+                half_extent_x=hx,
+                half_extent_y=hy,
                 snow_thickness=cfg.snow_thickness,
             )
         )
@@ -660,7 +670,8 @@ def spawn_snow_terrain(
             snow_terrain_height(
                 np.array(rx),
                 np.array(ry),
-                half_extent=cfg.bed_half_extent,
+                half_extent_x=hx,
+                half_extent_y=hy,
                 snow_thickness=cfg.snow_thickness,
             )
         )
@@ -697,6 +708,8 @@ class SnowTerrainCfg(SpawnerCfg):
 
     func: Any = spawn_snow_terrain
     bed_half_extent: float = DEFAULT_BED_HALF_EXTENT
+    bed_half_extent_x: float | None = None
+    bed_half_extent_y: float | None = None
     snow_thickness: float = DEFAULT_SNOW_THICKNESS
     terrain_extent: float = 34.0
     grid_resolution: int = 160
@@ -707,10 +720,11 @@ class SnowTerrainCfg(SpawnerCfg):
 class ChoreographyCfg:
     """Timing and amplitude parameters for the snow-angel choreography."""
 
-    settle_s: float = 1.0
+    settle_s: float = 0.25
     sweep_cycles: int = 3
     sweep_period_s: float = 2.6
     hold_s: float = 2.0
+    continuous: bool = False
     arm_roll_rest: float = 0.15
     arm_roll_peak: float = 2.45
     hip_roll_rest: float = 0.06
@@ -746,6 +760,11 @@ def choreography_status(sim_time_s: float, cfg: ChoreographyCfg) -> Choreography
         return ChoreographyStatus(phase="settle", cycle_index=0, cycle_count=cfg.sweep_cycles, progress=progress)
 
     t_sweep = t - cfg.settle_s
+    if cfg.continuous:
+        cycle_idx = int(t_sweep // cfg.sweep_period_s) + 1
+        progress = (t_sweep % cfg.sweep_period_s) / cfg.sweep_period_s if cfg.sweep_period_s > 0.0 else 0.0
+        return ChoreographyStatus(phase="sweep", cycle_index=cycle_idx, cycle_count=0, progress=progress)
+
     if t_sweep < cfg.sweep_duration_s:
         cycle_idx = min(int(t_sweep // cfg.sweep_period_s) + 1, cfg.sweep_cycles)
         progress = t_sweep / cfg.sweep_duration_s if cfg.sweep_duration_s > 0.0 else 1.0
@@ -1225,16 +1244,32 @@ def build_parser() -> argparse.ArgumentParser:
         "--bed-half-extent",
         dest="bed_half_extent",
         type=float,
-        default=DEFAULT_BED_HALF_EXTENT,
-        help=f"Half-width/length of the square snow bed [m]. Defaults to {DEFAULT_BED_HALF_EXTENT:g}.",
+        default=None,
+        help="Optional square snow-bed half-extent [m] overriding both X and Y extents.",
+    )
+    parser.add_argument(
+        "--bed_half_extent_x",
+        "--bed-half-extent-x",
+        dest="bed_half_extent_x",
+        type=float,
+        default=DEFAULT_BED_HALF_EXTENT_X,
+        help=f"Half-length (head-to-feet X axis) of the snow bed [m]. Defaults to {DEFAULT_BED_HALF_EXTENT_X:g}.",
+    )
+    parser.add_argument(
+        "--bed_half_extent_y",
+        "--bed-half-extent-y",
+        dest="bed_half_extent_y",
+        type=float,
+        default=DEFAULT_BED_HALF_EXTENT_Y,
+        help=f"Half-width (wingspan Y axis) of the snow bed [m]. Defaults to {DEFAULT_BED_HALF_EXTENT_Y:g}.",
     )
     parser.add_argument(
         "--sweep_cycles",
         "--sweep-cycles",
         dest="sweep_cycles",
         type=int,
-        default=3,
-        help="Number of snow-angel arm/leg sweep cycles.",
+        default=0,
+        help="Number of snow-angel sweep cycles (0 loops continuously without stopping).",
     )
     parser.add_argument(
         "--mpm_substeps",
@@ -1601,7 +1636,7 @@ def _enable_visual_mesh_mpm_colliders(
     *,
     body_substring: str = "Robot",
     collider_margin: float = 0.003,
-    collider_friction: float = 0.15,
+    collider_friction: float = 0.08,
 ) -> tuple[int, int]:
     """Switch MPM particle collisions on matching robot bodies to their exact visual meshes.
 
@@ -1672,8 +1707,8 @@ def _make_mpm_solver_cfg(
         "voxel_size": voxel_size,
         "grid_type": "sparse",
         "grid_padding": 0,
-        "max_active_cell_count": 1 << 16,
-        "max_leaf_node_count": 1 << 13,
+        "max_active_cell_count": 1 << 17,
+        "max_leaf_node_count": 1 << 14,
         "max_lower_node_count": 1 << 10,
         "max_upper_node_count": 1 << 8,
         "max_iterations": 48,
@@ -1878,7 +1913,12 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
     voxel_size = float(args_cli.voxel_size)
     particles_per_cell = float(getattr(args_cli, "particles_per_cell", DEFAULT_PARTICLES_PER_CELL))
     snow_thickness = float(args_cli.snow_thickness)
-    half_extent = float(args_cli.bed_half_extent)
+    if getattr(args_cli, "bed_half_extent", None) is not None:
+        half_extent_x = float(args_cli.bed_half_extent)
+        half_extent_y = float(args_cli.bed_half_extent)
+    else:
+        half_extent_x = float(getattr(args_cli, "bed_half_extent_x", DEFAULT_BED_HALF_EXTENT_X))
+        half_extent_y = float(getattr(args_cli, "bed_half_extent_y", DEFAULT_BED_HALF_EXTENT_Y))
     particle_spacing = voxel_size / particles_per_cell
     jitter_width = 0.30 * particle_spacing
 
@@ -1911,11 +1951,39 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
     # Center head (-0.42 m from pelvis) and feet (+0.78 m from pelvis) around x = 0,
     # with the lower half of the torso and limbs seated deeply into the snow bed while
     # keeping the upper profile clear so multi-cycle sweeps carve crisp wings without burial.
-    robot_init_pos = (-0.12, 0.0, snow_thickness + 0.070)
+    robot_init_pos = (-0.08, 0.0, snow_thickness + 0.048)
 
-    # Rotate logos upright around Z (x, y, z, w) so they face CAMERA_EYE cleanly without occlusion.
-    _logo_yaw = math.radians(78.0)
+    # Rotate logos upright around Z (x, y, z, w) so they face CAMERA_EYE cleanly along a shared baseline.
+    _logo_yaw = math.radians(83.5)
     logo_rot_face_cam = (0.0, 0.0, math.sin(0.5 * _logo_yaw), math.cos(0.5 * _logo_yaw))
+    _logo_bx, _logo_by = math.cos(_logo_yaw), math.sin(_logo_yaw)
+    _logo_base_x = -half_extent_x - 0.12
+    _il_x, _il_y = _logo_base_x - 0.28 * _logo_bx, -0.28 * _logo_by
+    _nv_x, _nv_y = _logo_base_x + 0.78 * _logo_bx, 0.78 * _logo_by
+    _il_z = (
+        float(
+            snow_terrain_height(
+                np.array(_il_x),
+                np.array(_il_y),
+                half_extent_x=half_extent_x,
+                half_extent_y=half_extent_y,
+                snow_thickness=snow_thickness,
+            )
+        )
+        - 0.004
+    )
+    _nv_z = (
+        float(
+            snow_terrain_height(
+                np.array(_nv_x),
+                np.array(_nv_y),
+                half_extent_x=half_extent_x,
+                half_extent_y=half_extent_y,
+                snow_thickness=snow_thickness,
+            )
+        )
+        - 0.004
+    )
 
     @configclass
     class SnowAngelSceneCfg(InteractiveSceneCfg):
@@ -1925,7 +1993,9 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
         winter_terrain = AssetBaseCfg(
             prim_path="/World/SnowTerrain",
             spawn=SnowTerrainCfg(
-                bed_half_extent=half_extent,
+                bed_half_extent=half_extent_y,
+                bed_half_extent_x=half_extent_x,
+                bed_half_extent_y=half_extent_y,
                 snow_thickness=snow_thickness,
             ),
         )
@@ -1934,7 +2004,7 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
         mpm_ground = RigidObjectCfg(
             prim_path="{ENV_REGEX_NS}/MPMGround",
             spawn=sim_utils.CuboidCfg(
-                size=(2.0 * half_extent + 0.02, 2.0 * half_extent + 0.02, 0.10),
+                size=(2.0 * half_extent_x + 0.24, 2.0 * half_extent_y + 0.24, 0.10),
                 rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(
                     rigid_body_enabled=True,
                     kinematic_enabled=True,
@@ -1951,6 +2021,49 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                 ),
             ),
             init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, -0.05)),
+        )
+
+        # Invisible perimeter snowpack curbs hidden beneath the flush SnowTerrain rim so
+        # non-cohesive powdery snow stays cleanly contained inside the dynamic plot.
+        mpm_curb_nx = RigidObjectCfg(
+            prim_path="{ENV_REGEX_NS}/MPMGroundCurbNX",
+            spawn=sim_utils.CuboidCfg(
+                visible=False,
+                size=(0.10, 2.0 * half_extent_y + 0.24, snow_thickness + 0.06),
+                rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(rigid_body_enabled=True, kinematic_enabled=True),
+                collision_props=ground_collision_props,
+            ),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(-half_extent_x - 0.05, 0.0, 0.5 * snow_thickness)),
+        )
+        mpm_curb_px = RigidObjectCfg(
+            prim_path="{ENV_REGEX_NS}/MPMGroundCurbPX",
+            spawn=sim_utils.CuboidCfg(
+                visible=False,
+                size=(0.10, 2.0 * half_extent_y + 0.24, snow_thickness + 0.06),
+                rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(rigid_body_enabled=True, kinematic_enabled=True),
+                collision_props=ground_collision_props,
+            ),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(half_extent_x + 0.05, 0.0, 0.5 * snow_thickness)),
+        )
+        mpm_curb_ny = RigidObjectCfg(
+            prim_path="{ENV_REGEX_NS}/MPMGroundCurbNY",
+            spawn=sim_utils.CuboidCfg(
+                visible=False,
+                size=(2.0 * half_extent_x + 0.04, 0.10, snow_thickness + 0.06),
+                rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(rigid_body_enabled=True, kinematic_enabled=True),
+                collision_props=ground_collision_props,
+            ),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, -half_extent_y - 0.05, 0.5 * snow_thickness)),
+        )
+        mpm_curb_py = RigidObjectCfg(
+            prim_path="{ENV_REGEX_NS}/MPMGroundCurbPY",
+            spawn=sim_utils.CuboidCfg(
+                visible=False,
+                size=(2.0 * half_extent_x + 0.04, 0.10, snow_thickness + 0.06),
+                rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(rigid_body_enabled=True, kinematic_enabled=True),
+                collision_props=ground_collision_props,
+            ),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, half_extent_y + 0.05, 0.5 * snow_thickness)),
         )
 
         # Low grazing winter sunlight casts crisp cool shadows inside the carved snow-angel ridges.
@@ -2020,23 +2133,23 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
             prim_path="{ENV_REGEX_NS}/SnowBed",
             spawn=MPMGridCfg(
                 visible=int(args_cli.grains_per_particle) <= 0,
-                lower=(-half_extent, -half_extent, 0.0),
-                upper=(half_extent, half_extent, snow_thickness),
+                lower=(-half_extent_x, -half_extent_y, 0.0),
+                upper=(half_extent_x, half_extent_y, snow_thickness),
                 voxel_size=voxel_size,
                 particles_per_cell=particles_per_cell,
                 particle_placement="cell_center",
                 jitter=jitter_width,
                 material=MPMParticleMaterialCfg(
                     density=SNOW_DENSITY,
-                    young_modulus=2.8e5,
+                    young_modulus=2.5e5,
                     poisson_ratio=0.15,
-                    friction=0.55,
-                    damping=0.04,
-                    yield_pressure=2.4e3,
-                    tensile_yield_ratio=0.08,
-                    yield_stress=140.0,
-                    hardening=2.4,
-                    softening_rate=0.08,
+                    friction=0.74,
+                    damping=0.015,
+                    yield_pressure=2.2e3,
+                    tensile_yield_ratio=0.0,
+                    yield_stress=0.0,
+                    hardening=2.2,
+                    softening_rate=0.20,
                     dilatancy=0.0,
                     viscosity=0.0,
                 ),
@@ -2044,22 +2157,22 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
             ),
         )
 
-        # Visual-only 3D Isaac Lab logo crowning the top-left head edge of the snow bed.
-        logo_il3 = AssetBaseCfg(
-            prim_path="/World/Logos/IL3",
-            spawn=LogoMeshCfg(part_name="IL3", scale=11.5),
+        # Visual-only 3D IsaacLab3 wordmark crowning the snow rim behind the robot head.
+        logo_isaaclab3 = AssetBaseCfg(
+            prim_path="/World/Logos/IsaacLab3",
+            spawn=LogoMeshCfg(part_name="IsaacLab3", scale=9.0),
             init_state=AssetBaseCfg.InitialStateCfg(
-                pos=(-half_extent + 0.22, -0.44, snow_thickness + 0.004),
+                pos=(_il_x, _il_y, _il_z),
                 rot=logo_rot_face_cam,
             ),
         )
 
-        # Visual-only 3D NVIDIA Eye logo crowning the top-right head edge beside IL3.
+        # Visual-only 3D NVIDIA Eye logo crowning the snow rim beside IsaacLab3.
         logo_nvidia = AssetBaseCfg(
             prim_path="/World/Logos/NVIDIAEye",
-            spawn=LogoMeshCfg(part_name="NVIDIAEye", scale=10.5),
+            spawn=LogoMeshCfg(part_name="NVIDIAEye", scale=8.5),
             init_state=AssetBaseCfg.InitialStateCfg(
-                pos=(-half_extent + 0.22, 0.48, snow_thickness + 0.004),
+                pos=(_nv_x, _nv_y, _nv_z),
                 rot=logo_rot_face_cam,
             ),
         )
@@ -2173,7 +2286,11 @@ def main() -> None:
             reason=reason,
         )
 
-    choreo_cfg = ChoreographyCfg(sweep_cycles=max(1, int(args_cli.sweep_cycles)))
+    sweep_cycles = int(args_cli.sweep_cycles)
+    choreo_cfg = ChoreographyCfg(
+        sweep_cycles=max(1, sweep_cycles),
+        continuous=sweep_cycles <= 0,
+    )
     sim_cfg = resolve_presets(
         create_sim_cfg(args_cli, adaptive_enabled=adaptive_enabled),
         overrides={"visualizer_cfgs.backend": args_cli.visualizer},

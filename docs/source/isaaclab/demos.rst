@@ -147,7 +147,7 @@ No source checkout is required.
                data-demo-args="--device cuda:0"
                data-demo-description="Lie supine in coupled Newton MPM snow and carve a snow angel with an Agile One S humanoid.">
          <img src="../../_static/demos/christmas_snow_angel.jpg"
-              alt="Agile One S humanoid carving a snow angel in MPM snow with IL3 and NVIDIA logos" loading="lazy">
+              alt="Agile One S humanoid carving a snow angel in MPM snow with IsaacLab3 and NVIDIA logos" loading="lazy">
          <span>Christmas Snow Angel</span>
        </button>
      </div>
