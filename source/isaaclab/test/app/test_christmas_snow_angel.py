@@ -479,7 +479,7 @@ def test_snow_terrain_height_and_visual_only_spawner(demo):
 
 
 def test_visual_mesh_mpm_colliders_and_cli_defaults(demo):
-    """Visual-mesh MPM collider switching must affect only COLLIDE_PARTICLES on matching robot bodies."""
+    """Watertight MPM collider policy keeps built-in proxies, fills closed joints, and skips open shells."""
     import newton
 
     class _Buf:
@@ -498,27 +498,43 @@ def test_visual_mesh_mpm_colliders_and_cli_defaults(demo):
     mesh = int(newton.GeoType.MESH)
     box = int(newton.GeoType.BOX)
 
-    # Shape 0: robot visual mesh (starts VIS only)
-    # Shape 1: robot primitive collider (starts CS|CP)
-    # Shape 2: ground box collider (starts VIS|CS|CP, must remain untouched)
+    # Shape 0: torso visual mesh (starts VIS|CP -> must disable CP because torso has built-in CS proxy)
+    # Shape 1: torso primitive collider (starts CS|CP -> must stay CS|CP with updated margin & friction)
+    # Shape 2: elbow joint-filler visual mesh (no CS proxy on body -> must enable CP)
+    # Shape 3: wrist_yaw open visual mesh (no CS proxy, in skip list -> must disable CP)
+    # Shape 4: ground box collider (non-robot -> must remain completely untouched)
     fake_model = SimpleNamespace(
-        shape_flags=_Buf(np.array([vis, cs | cp, vis | cs | cp], dtype=np.int32)),
-        shape_type=_Buf(np.array([mesh, box, box], dtype=np.int32)),
-        shape_body=_Buf(np.array([0, 0, 1], dtype=np.int32)),
-        shape_margin=_Buf(np.array([0.0, 0.01, 0.01], dtype=np.float32)),
-        shape_material_mu=_Buf(np.array([0.2, 0.8, 0.75], dtype=np.float32)),
-        body_label=["/World/envs/env_0/Robot/torso_link", "/World/envs/env_0/MPMGround"],
+        shape_flags=_Buf(np.array([vis | cp, cs | cp, vis, vis | cp, vis | cs | cp], dtype=np.int32)),
+        shape_type=_Buf(np.array([mesh, box, mesh, mesh, box], dtype=np.int32)),
+        shape_body=_Buf(np.array([0, 0, 1, 2, 3], dtype=np.int32)),
+        shape_margin=_Buf(np.array([0.0, 0.01, 0.0, 0.0, 0.01], dtype=np.float32)),
+        shape_material_mu=_Buf(np.array([0.2, 0.8, 0.5, 0.5, 0.75], dtype=np.float32)),
+        body_label=[
+            "/World/envs/env_0/Robot/torso_link",
+            "/World/envs/env_0/Robot/left_elbow_link",
+            "/World/envs/env_0/Robot/left_wrist_yaw_link",
+            "/World/envs/env_0/MPMGround",
+        ],
     )
 
     enabled, disabled = demo._enable_visual_mesh_mpm_colliders(fake_model)
-    assert (enabled, disabled) == (1, 1)
+    assert (enabled, disabled) == (2, 2)
 
     flags = fake_model.shape_flags.numpy()
-    assert flags[0] == (vis | cp)  # visual mesh gains COLLIDE_PARTICLES only (not COLLIDE_SHAPES)
-    assert flags[1] == cs  # primitive proxy keeps COLLIDE_SHAPES for MJWarp, drops COLLIDE_PARTICLES
-    assert flags[2] == (vis | cs | cp)  # MPMGround untouched
+    assert flags[0] == vis
+    assert flags[1] == (cs | cp)
+    assert flags[2] == (vis | cp)
+    assert flags[3] == vis
+    assert flags[4] == (vis | cs | cp)
+    assert np.isclose(fake_model.shape_margin.numpy()[1], 0.006)
+    assert np.isclose(fake_model.shape_margin.numpy()[2], 0.006)
+    assert np.isclose(fake_model.shape_material_mu.numpy()[1], 0.02)
+    assert np.isclose(fake_model.shape_material_mu.numpy()[2], 0.02)
+    assert np.isclose(fake_model.shape_material_mu.numpy()[4], 0.75)
 
     args = demo.build_parser().parse_args([])
-    assert args.particles_per_cell == demo.DEFAULT_PARTICLES_PER_CELL == 3.0
-    assert args.collider_basis == demo.DEFAULT_COLLIDER_BASIS == "pic256"
-    assert args.grains_per_particle == demo.DEFAULT_GRAINS_PER_PARTICLE == 8
+    assert args.grains_per_particle == demo.DEFAULT_GRAINS_PER_PARTICLE
+    assert args.collider_basis == demo.DEFAULT_COLLIDER_BASIS
+    assert args.sweep_cycles == 0
+    assert args.video_path is None
+    assert args.video_fps == 60

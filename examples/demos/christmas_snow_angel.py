@@ -1635,13 +1635,18 @@ def _enable_visual_mesh_mpm_colliders(
     model: Any,
     *,
     body_substring: str = "Robot",
-    collider_margin: float = 0.003,
-    collider_friction: float = 0.08,
+    collider_margin: float = 0.006,
+    collider_friction: float = 0.02,
 ) -> tuple[int, int]:
-    """Switch MPM particle collisions on matching robot bodies to their exact visual meshes.
+    """Configure watertight MPM particle colliders on matching robot bodies.
 
-    Leaves ``ShapeFlags.COLLIDE_SHAPES`` (used by MJWarp rigid contacts) and ``ShapeFlags.VISIBLE``
-    (used by rendering) untouched so only snow-particle collision queries target the visual geometry.
+    Uses the robot's built-in watertight primitive and convex collision shapes
+    (``ShapeFlags.COLLIDE_SHAPES``) wherever present so non-manifold CAD visual shells
+    on the ankles, wrists, and fingers never invert SDF signs or snag snow particles.
+    For joint-filler links without built-in collision proxies (e.g. elbow, hip_roll,
+    shoulder_roll, wrist_pitch), enables their visual mesh if closed; skips open/cosmetic
+    hand shells entirely. Leaves ``ShapeFlags.COLLIDE_SHAPES`` and ``ShapeFlags.VISIBLE``
+    untouched.
     """
     import newton
 
@@ -1652,28 +1657,55 @@ def _enable_visual_mesh_mpm_colliders(
     mus = model.shape_material_mu.numpy().copy()
 
     vis_flag = int(newton.ShapeFlags.VISIBLE)
+    col_flag = int(newton.ShapeFlags.COLLIDE_SHAPES)
     col_part_flag = int(newton.ShapeFlags.COLLIDE_PARTICLES)
     mesh_type = int(newton.GeoType.MESH)
 
     vis_mask = (flags & vis_flag) > 0
-    robot_vis_bodies: set[int] = set()
+    col_mask = (flags & col_flag) > 0
+
+    # Bodies that already ship watertight primitive / convex collision proxies.
+    bodies_with_col: set[int] = set()
     for s in range(len(flags)):
         b = int(bodies[s])
-        if b < 0:
-            continue
-        if body_substring in model.body_label[b] and vis_mask[s] and int(types[s]) == mesh_type:
-            robot_vis_bodies.add(b)
+        if b >= 0 and body_substring in model.body_label[b] and col_mask[s]:
+            bodies_with_col.add(b)
 
-    if not robot_vis_bodies:
-        return 0, 0
+    # Non-watertight cosmetic / open-shell links that should never collide via raw visual CAD meshes.
+    skip_vis_substrings = (
+        "cover",
+        "sensor_frame",
+        "wrist_yaw",
+        "finger",
+        "thumb",
+        "pinky",
+        "palm",
+        "ankle_pitch",
+        "head_pitch",
+        "mount",
+    )
 
     enabled = 0
     disabled = 0
     for s in range(len(flags)):
         b = int(bodies[s])
-        if b not in robot_vis_bodies:
+        if b < 0 or body_substring not in model.body_label[b]:
             continue
-        if vis_mask[s] and int(types[s]) == mesh_type:
+        bname = model.body_label[b].split("/")[-1]
+        if b in bodies_with_col:
+            if col_mask[s]:
+                flags[s] |= col_part_flag
+                margins[s] = collider_margin
+                mus[s] = collider_friction
+                enabled += 1
+            elif (flags[s] & col_part_flag) > 0:
+                flags[s] &= ~col_part_flag
+                disabled += 1
+        elif any(sub in bname for sub in skip_vis_substrings):
+            if (flags[s] & col_part_flag) > 0:
+                flags[s] &= ~col_part_flag
+                disabled += 1
+        elif vis_mask[s] and int(types[s]) == mesh_type:
             flags[s] |= col_part_flag
             margins[s] = collider_margin
             mus[s] = collider_friction
@@ -1711,7 +1743,7 @@ def _make_mpm_solver_cfg(
         "max_leaf_node_count": 1 << 14,
         "max_lower_node_count": 1 << 10,
         "max_upper_node_count": 1 << 8,
-        "max_iterations": 48,
+        "max_iterations": 72,
         "tolerance": 1.0e-4,
         "solver": "auto",
         "warmstart_mode": "auto",
@@ -1722,7 +1754,8 @@ def _make_mpm_solver_cfg(
         "collider_basis": collider_basis,
         "collider_normal_from_sdf_gradient": True,
         "collider_velocity_mode": "forward",
-        "air_drag": 0.02,
+        "air_drag": 0.005,
+        "critical_fraction": 0.0,
         "project_outside_colliders": False,
         "separate_worlds": True,
     }
@@ -1951,13 +1984,13 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
     # Center head (-0.42 m from pelvis) and feet (+0.78 m from pelvis) around x = 0,
     # with the lower half of the torso and limbs seated deeply into the snow bed while
     # keeping the upper profile clear so multi-cycle sweeps carve crisp wings without burial.
-    robot_init_pos = (-0.08, 0.0, snow_thickness + 0.048)
+    robot_init_pos = (-0.08, 0.0, snow_thickness + 0.062)
 
     # Rotate logos upright around Z (x, y, z, w) so they face CAMERA_EYE cleanly along a shared baseline.
     _logo_yaw = math.radians(83.5)
     logo_rot_face_cam = (0.0, 0.0, math.sin(0.5 * _logo_yaw), math.cos(0.5 * _logo_yaw))
     _logo_bx, _logo_by = math.cos(_logo_yaw), math.sin(_logo_yaw)
-    _logo_base_x = -half_extent_x - 0.12
+    _logo_base_x = -half_extent_x - 0.24
     _il_x, _il_y = _logo_base_x - 0.28 * _logo_bx, -0.28 * _logo_by
     _nv_x, _nv_y = _logo_base_x + 0.78 * _logo_bx, 0.78 * _logo_by
     _il_z = (
