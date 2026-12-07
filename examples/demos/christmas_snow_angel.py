@@ -64,6 +64,8 @@ DEFAULT_SNOW_THICKNESS = 0.21
 DEFAULT_BED_HALF_EXTENT_X = 1.06
 DEFAULT_BED_HALF_EXTENT_Y = 1.26
 DEFAULT_BED_HALF_EXTENT = DEFAULT_BED_HALF_EXTENT_Y
+DEFAULT_RENDER_MODE = "surface"
+DEFAULT_SURFACE_VOXEL_SIZE = 0.011
 DEFAULT_GRAINS_PER_PARTICLE = 8
 DEFAULT_COLLIDER_BASIS = "pic256"
 
@@ -263,10 +265,10 @@ def snow_terrain_height(
     y_arr = np.asarray(y, dtype=np.float64)
     d = np.maximum(np.abs(x_arr) - hx, np.abs(y_arr) - hy)
 
-    # Smooth rim ramp inside the plot margin (-0.14..-0.035 m) so the terrain is already flush with
-    # the undisturbed snow surface well before d = 0, sealing any dark hairline along the edges/corners.
+    # Smooth rim ramp inside the plot margin (-0.14..-0.035 m) so the terrain sits flush with
+    # the settled MPM snow surface well before d = 0, hiding the perimeter seam.
     rim_blend = _smoothstep(-0.14, -0.035, d)
-    base_z = -0.02 + (snow_thickness + 0.005 + 0.02) * rim_blend
+    base_z = -0.02 + (snow_thickness - 0.002 + 0.02) * rim_blend
 
     # Gentle wind-sculpted near-field snowdrifts just outside the plot.
     w_drift = _smoothstep(0.06, 1.5, d)
@@ -1280,13 +1282,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Implicit-MPM substeps per coupled 60 Hz frame.",
     )
     parser.add_argument(
+        "--render_mode",
+        "--render-mode",
+        dest="render_mode",
+        type=str,
+        choices=("surface", "grains", "particles"),
+        default=DEFAULT_RENDER_MODE,
+        help=(
+            "Snow visualization mode: 'surface' reconstructs a continuous anisotropic GPU snow mesh, "
+            "'grains' advects upsampled passive snow spheres, and 'particles' renders raw MPM particles. "
+            f"Defaults to '{DEFAULT_RENDER_MODE}'."
+        ),
+    )
+    parser.add_argument(
+        "--surface_voxel_size",
+        "--surface-voxel-size",
+        dest="surface_voxel_size",
+        type=float,
+        default=DEFAULT_SURFACE_VOXEL_SIZE,
+        help=f"Voxel size [m] for GPU snow surface reconstruction. Defaults to {DEFAULT_SURFACE_VOXEL_SIZE:g}.",
+    )
+    parser.add_argument(
         "--grains_per_particle",
         "--grains-per-particle",
         dest="grains_per_particle",
         type=int,
         default=DEFAULT_GRAINS_PER_PARTICLE,
         help=(
-            "Passive visual snow grains advected per MPM particle (0 renders raw physics particles). "
+            "Passive visual snow grains advected per MPM particle when --render_mode=grains. "
             f"Defaults to {DEFAULT_GRAINS_PER_PARTICLE}."
         ),
     )
@@ -1540,13 +1563,118 @@ class SnowGrainRenderer:
         )
 
 
+class SnowSurfaceRenderer:
+    """GPU anisotropic particle-surface reconstruction for powdery continuous snow in GL and OVRTX."""
+
+    def __init__(
+        self,
+        *,
+        backend: Any,
+        mpm_solver: Any,
+        particle_spacing: float,
+        surface_voxel_size: float = DEFAULT_SURFACE_VOXEL_SIZE,
+        use_cuda_graph: bool = True,
+    ) -> None:
+        self._model = backend.model
+        self._state = backend.state_0
+        self._solver = mpm_solver
+        self.surface_voxel_size = float(surface_voxel_size)
+        kernel_radius = max(2.4 * float(particle_spacing), 1.5 * self.surface_voxel_size)
+        self._surface = mpm_solver.create_particle_surface(
+            voxel_size=self.surface_voxel_size,
+            max_grid_cells=6_000_000,
+            kernel_radius=kernel_radius,
+            threshold=0.30,
+            anisotropic=True,
+            kernel_scale=0.55,
+            anisotropy_ratio=6.0,
+            anisotropy_scale=1.35,
+            anisotropy_min_neighbors=6,
+            anisotropy_binning=True,
+            anisotropy_strength=0.80,
+            field_smooth_iterations=0,
+            mesh_smooth_iterations=0,
+        )
+        device = self._model.device
+        self._empty_points = wp.empty(0, dtype=wp.vec3, device=device)
+        self._empty_indices = wp.empty(0, dtype=wp.int32, device=device)
+        self._empty_normals = wp.empty(0, dtype=wp.vec3, device=device)
+        self._face_counts_buf = wp.full(512_000, 3, dtype=wp.int32, device=device)
+
+        self._surface_mesh = None
+        self._surface_graph = None
+        self.points = self._empty_points
+        self.indices = self._empty_indices
+        self.normals = self._empty_normals
+        self.face_counts = self._face_counts_buf[:0]
+        self.triangle_count = 0
+        self.hidden = True
+
+        if use_cuda_graph and device.is_cuda:
+            self._surface_mesh = self._extract()
+            with wp.ScopedCapture(device=device) as capture:
+                self._surface_mesh = self._extract()
+            self._surface_graph = capture.graph
+        self.update()
+
+    def _extract(self):
+        return self._solver.extract_particle_surface(
+            self._state,
+            self._surface,
+            compute_normals=True,
+        )
+
+    def update(self) -> int:
+        """Reconstruct the snow surface mesh on GPU and return its triangle count."""
+        if self._surface_graph is None:
+            self._surface_mesh = self._extract()
+        else:
+            wp.capture_launch(self._surface_graph)
+        verts, indices, normals = self._surface_mesh.to_arrays()
+        if verts is None or verts.shape[0] == 0 or indices is None or indices.shape[0] == 0:
+            self.points = self._empty_points
+            self.indices = self._empty_indices
+            self.normals = self._empty_normals
+            self.face_counts = self._face_counts_buf[:0]
+            self.triangle_count = 0
+            self.hidden = True
+            return 0
+        tri_count = int(indices.shape[0] // 3)
+        if tri_count > self._face_counts_buf.shape[0]:
+            self._face_counts_buf = wp.full(int(tri_count * 1.25), 3, dtype=wp.int32, device=self._model.device)
+        self.points = verts
+        self.indices = indices.view(wp.int32)
+        self.normals = normals
+        self.face_counts = self._face_counts_buf[:tri_count]
+        self.triangle_count = tri_count
+        self.hidden = False
+        return tri_count
+
+    def draw_gl(self, viewer: Any) -> None:
+        """Publish the snow surface mesh to Newton's OpenGL viewer on GPU."""
+        self.update()
+        viewer.log_mesh(
+            "/snow_surface",
+            self.points,
+            self.indices,
+            normals=self.normals,
+            hidden=self.hidden,
+            backface_culling=False,
+            color=SNOW_COLOR,
+            roughness=0.90,
+            metallic=0.0,
+            dynamic=True,
+        )
+
+
 def _make_snow_visualizer_cls():
-    """Build a NewtonGLVisualizer subclass that publishes upsampled GPU snow grains to GL and OVRTX."""
+    """Build a NewtonGLVisualizer subclass that publishes GPU snow surfaces or grains to GL and OVRTX."""
     from builtins import ExceptionGroup
 
     from isaaclab_visualizers.newton import NewtonGLBackendCfg, NewtonGLVisualizer
 
     class _SnowAngelGLVisualizer(NewtonGLVisualizer):
+        surface_renderer: SnowSurfaceRenderer | None = None
         grain_renderer: SnowGrainRenderer | None = None
 
         def initialize(self, sim, *, cameras):
@@ -1559,19 +1687,111 @@ def _make_snow_visualizer_cls():
 
         def _update_state(self):
             state = super()._update_state()
-            if self.grain_renderer is not None:
+            if self.surface_renderer is not None:
+                self.surface_renderer.draw_gl(self._viewer)
+            elif self.grain_renderer is not None:
                 self.grain_renderer.draw_gl(self._viewer)
             return state
 
         def _update_snow_geometry(self, renderer) -> None:
-            if self.grain_renderer is None:
-                return
+            if self.surface_renderer is not None:
+                self._update_snow_surface_rtx(renderer)
+            elif self.grain_renderer is not None:
+                self._update_snow_grains_rtx(renderer)
+
+        def _update_snow_surface_rtx(self, renderer) -> None:
+            import ovstage
+            from isaaclab_ov.renderers.ovrtx_renderer import points_tensor_from_warp
+            from ovrtx import DataAccess, Semantic
+
+            from pxr import Sdf, Usd, UsdGeom, UsdShade
+
+            surf = self.surface_renderer
+            assert surf is not None
+            surf.update()
+            queries = self._snow_queries.setdefault(renderer, {})
+            errors = renderer.drain_pending_renders()
+            if errors:
+                raise ExceptionGroup("RTX renders failed before snow surface update", errors)
+
+            root = f"/SnowAngelSurface_{id(self)}"
+            mesh_path = f"{root}/Surface"
+            if not queries:
+                stage = Usd.Stage.CreateInMemory()
+                stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/Snow").GetPrim())
+                mesh = UsdGeom.Mesh.Define(stage, "/Snow/Surface")
+                UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("omni:scenePartition", Sdf.ValueTypeNames.Token).Set("viewer")
+                mesh.CreatePointsAttr(surf.points.numpy())
+                mesh.CreateNormalsAttr(surf.normals.numpy())
+                mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+                mesh.CreateFaceVertexIndicesAttr(surf.indices.numpy())
+                mesh.CreateFaceVertexCountsAttr(surf.face_counts.numpy())
+                mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+                mesh.CreateDoubleSidedAttr(True)
+                material = _create_snow_material(stage, "/Snow/Surface/Material")
+                UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+                usd = stage.GetRootLayer().ExportToString()
+                renderer.geometry_resources.callback(self._snow_queries.pop, renderer, None)
+                if renderer._use_ovstage:
+                    reference = ovstage.population.add_usd_reference_from_string(renderer.scene.stage, usd, root)
+                    renderer.geometry_resources.callback(renderer._remove_usd_reference, reference)
+                    ovstage.population.apply_usd_changes(renderer.scene.stage, ordinal=renderer.scene.ordinal)
+                    queries[mesh_path] = renderer.geometry_resources.enter_context(renderer.scene.query([mesh_path]))
+                else:
+                    reference = renderer.backend.renderer.add_usd_reference_from_string(usd, root)
+                    renderer.geometry_resources.callback(renderer.backend.renderer.remove_usd, reference)
+                    queries[mesh_path] = None
+
+            stream = wp.get_stream(surf._model.device).cuda_stream or 1
+            attributes = {
+                "points": surf.points,
+                "normals": surf.normals,
+                "faceVertexIndices": surf.indices,
+                "faceVertexCounts": surf.face_counts,
+            }
+            for attr_name, values in attributes.items():
+                if renderer._use_ovstage:
+                    semantic = {
+                        "points": ovstage.AttributeSemantic.POINT,
+                        "normals": ovstage.AttributeSemantic.NORMAL,
+                    }.get(attr_name, ovstage.AttributeSemantic.NONE)
+                    tensor = points_tensor_from_warp(values) if attr_name in ("points", "normals") else values
+                    renderer.scene.stage.write_attribute(
+                        queries[mesh_path],
+                        attr_name,
+                        ordinal=renderer.scene.ordinal,
+                        tensors=[tensor],
+                        is_array=True,
+                        semantic=semantic,
+                        cuda_stream=stream,
+                    ).wait()
+                else:
+                    renderer.backend.renderer.write_array_attribute(
+                        [mesh_path], attr_name, [values], data_access=DataAccess.ASYNC, cuda_stream=stream
+                    )
+            token = "invisible" if surf.hidden else "inherited"
+            if renderer._use_ovstage:
+                renderer.scene.stage.write_attribute(
+                    queries[mesh_path],
+                    "visibility",
+                    ordinal=renderer.scene.ordinal,
+                    tensors=np.array([renderer.scene.paths.intern_token(token).raw_id], dtype=np.uint64),
+                    is_array=False,
+                    semantic=ovstage.AttributeSemantic.TOKEN_ID,
+                ).wait()
+            else:
+                renderer.backend.renderer.write_attribute(
+                    [mesh_path], "visibility", [token], semantic=Semantic.TOKEN_STRING
+                )
+
+        def _update_snow_grains_rtx(self, renderer) -> None:
             import ovstage
             from isaaclab_ov.stage import OVSTAGE_POINT_DTYPE
             from ovrtx import DataAccess
 
             from pxr import Usd, UsdGeom, UsdShade
 
+            assert self.grain_renderer is not None
             self.grain_renderer.update()
             queries = self._snow_queries.setdefault(renderer, {})
             errors = renderer.drain_pending_renders()
@@ -1848,7 +2068,8 @@ def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> A
     if not str(args_cli.device).startswith("cuda"):
         raise RuntimeError("The Newton implicit-MPM snow-angel demo requires a CUDA device.")
 
-    grains_per_particle = max(0, int(args_cli.grains_per_particle))
+    render_mode = str(getattr(args_cli, "render_mode", DEFAULT_RENDER_MODE))
+    grains_per_particle = max(0, int(args_cli.grains_per_particle)) if render_mode == "grains" else 0
     mpm_solver_cfg = _make_mpm_solver_cfg(
         voxel_size=args_cli.voxel_size,
         adaptive_enabled=adaptive_enabled,
@@ -1894,7 +2115,7 @@ def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> A
     )
 
     _, snow_backend_cfg_cls = _make_snow_visualizer_cls()
-    show_raw_particles = grains_per_particle == 0
+    show_raw_particles = render_mode == "particles"
     rtx_snow_settings = {
         "omni:rtx:rtpt:spp": ("Int", 4),
         "omni:rtx:rtpt:maxBounces": ("UInt", 6),
@@ -1953,7 +2174,7 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
         half_extent_x = float(getattr(args_cli, "bed_half_extent_x", DEFAULT_BED_HALF_EXTENT_X))
         half_extent_y = float(getattr(args_cli, "bed_half_extent_y", DEFAULT_BED_HALF_EXTENT_Y))
     particle_spacing = voxel_size / particles_per_cell
-    jitter_width = 0.30 * particle_spacing
+    jitter_width = 0.75 * particle_spacing
 
     collision_props = [
         sim_utils.UsdPhysicsCollisionCfg(collision_enabled=True),
@@ -2033,10 +2254,12 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
             ),
         )
 
-        # Shared kinematic collider slab supporting both the robot and the MPM snow bed.
+        # Invisible kinematic collider slab supporting both the robot and the MPM snow bed
+        # (SnowGround renders the powdery OmniSurface floor beneath deep carved trenches).
         mpm_ground = RigidObjectCfg(
             prim_path="{ENV_REGEX_NS}/MPMGround",
             spawn=sim_utils.CuboidCfg(
+                visible=False,
                 size=(2.0 * half_extent_x + 0.24, 2.0 * half_extent_y + 0.24, 0.10),
                 rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(
                     rigid_body_enabled=True,
@@ -2099,23 +2322,24 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
             init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, half_extent_y + 0.05, 0.5 * snow_thickness)),
         )
 
-        # Low grazing winter sunlight casts crisp cool shadows inside the carved snow-angel ridges.
+        # Low grazing winter sunlight (~21 deg elevation across the snow angel) casts crisp
+        # icy-blue shadows inside the carved wing and leg ridges while keeping berms bright white.
         sun_light = AssetBaseCfg(
             prim_path="/World/SunLight",
             spawn=sim_utils.DistantLightCfg(
-                intensity=3200.0,
-                angle=0.8,
-                color=(1.0, 0.95, 0.88),
+                intensity=5200.0,
+                angle=1.2,
+                color=(1.0, 0.96, 0.90),
             ),
-            init_state=AssetBaseCfg.InitialStateCfg(rot=(0.76, -0.45, 0.42, -0.21)),
+            init_state=AssetBaseCfg.InitialStateCfg(rot=(0.826175, 0.491058, -0.276220, 0.000000)),
         )
 
-        # Cool wintry sky fill light to tint snow shadows icy blue.
+        # Cool wintry sky fill light to tint snow shadows icy blue without washing out trench relief.
         dome_light = AssetBaseCfg(
             prim_path="/World/DomeLight",
             spawn=sim_utils.DomeLightCfg(
-                intensity=950.0,
-                color=(0.68, 0.80, 0.98),
+                intensity=660.0,
+                color=(0.58, 0.77, 1.00),
             ),
         )
 
@@ -2161,11 +2385,11 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
             },
         )
 
-        # Implicit-MPM snow bed (hide raw physics spheres when passive render grains are active).
+        # Implicit-MPM snow bed (hide raw physics spheres when surface mesh or passive grains are active).
         snow_bed = MPMObjectCfg(
             prim_path="{ENV_REGEX_NS}/SnowBed",
             spawn=MPMGridCfg(
-                visible=int(args_cli.grains_per_particle) <= 0,
+                visible=str(getattr(args_cli, "render_mode", DEFAULT_RENDER_MODE)) == "particles",
                 lower=(-half_extent_x, -half_extent_y, 0.0),
                 upper=(half_extent_x, half_extent_y, snow_thickness),
                 voxel_size=voxel_size,
@@ -2276,8 +2500,11 @@ def _register_ui_controls(
                 imgui.text(f"Sleeping MPM: {stats.sleeping:,}")
             else:
                 imgui.text(f"MPM particles: {stats.total:,}")
+            surface_tris = state_box.get("surface_tris", 0)
             grain_count = state_box.get("grain_count", 0)
-            if grain_count > 0:
+            if surface_tris > 0:
+                imgui.text(f"Snow surface: {surface_tris:,} tris")
+            elif grain_count > 0:
                 imgui.text(f"Render grains: {grain_count:,} ({state_box.get('grains_per_particle', 1)}x)")
 
             if imgui.button("Reset Snow Angel"):
@@ -2286,6 +2513,40 @@ def _register_ui_controls(
             imgui.text("(or press R)")
 
         viz.register_ui_callback(_draw_panel, position="side")
+
+
+def _attach_snow_renderer(
+    sim: Any,
+    *,
+    backend: Any,
+    mpm_solver: Any,
+    args_cli: argparse.Namespace,
+) -> tuple[SnowSurfaceRenderer | None, SnowGrainRenderer | None]:
+    """Instantiate and bind the requested GPU snow surface or grain renderer to active visualizers."""
+    render_mode = str(getattr(args_cli, "render_mode", DEFAULT_RENDER_MODE))
+    if mpm_solver is None:
+        return None, None
+    visualizers = getattr(sim, "visualizers", ())
+    if render_mode == "surface" and visualizers:
+        particle_spacing = float(args_cli.voxel_size) / float(args_cli.particles_per_cell)
+        surface_renderer = SnowSurfaceRenderer(
+            backend=backend,
+            mpm_solver=mpm_solver,
+            particle_spacing=particle_spacing,
+            surface_voxel_size=float(args_cli.surface_voxel_size),
+            use_cuda_graph=not args_cli.disable_cuda_graph,
+        )
+        for viz in visualizers:
+            if hasattr(viz, "surface_renderer"):
+                viz.surface_renderer = surface_renderer
+        return surface_renderer, None
+    if render_mode == "grains" and getattr(mpm_solver, "grains", None) is not None:
+        grain_renderer = SnowGrainRenderer(model=backend.model, mpm_solver=mpm_solver)
+        for viz in visualizers:
+            if hasattr(viz, "grain_renderer"):
+                viz.grain_renderer = grain_renderer
+        return None, grain_renderer
+    return None, None
 
 
 def main() -> None:
@@ -2376,16 +2637,18 @@ def main() -> None:
             backend.forward()
             controller.attach()
 
-        grain_renderer: SnowGrainRenderer | None = None
-        if mpm_solver is not None and getattr(mpm_solver, "grains", None) is not None:
-            grain_renderer = SnowGrainRenderer(model=backend.model, mpm_solver=mpm_solver)
-            for viz in getattr(sim, "visualizers", ()):
-                if hasattr(viz, "grain_renderer"):
-                    viz.grain_renderer = grain_renderer
+        render_mode = str(getattr(args_cli, "render_mode", DEFAULT_RENDER_MODE))
+        surface_renderer, grain_renderer = _attach_snow_renderer(
+            sim,
+            backend=backend,
+            mpm_solver=mpm_solver,
+            args_cli=args_cli,
+        )
 
         ui_state: dict[str, Any] = {
             "status": choreography_status(0.0, choreo_cfg),
             "stats": controller.get_stats(),
+            "surface_tris": surface_renderer.triangle_count if surface_renderer is not None else 0,
             "grain_count": grain_renderer.total_grains if grain_renderer is not None else 0,
             "grains_per_particle": grain_renderer.grains_per_particle if grain_renderer is not None else 0,
             "reset_requested": False,
@@ -2393,10 +2656,12 @@ def main() -> None:
         _register_ui_controls(sim, ui_state)
 
         logger.info(
-            "Christmas snow-angel demo ready: robot=%s, particles=%d, render_grains=%d (%dx), "
-            "voxel=%.3f m, adaptive_mpm=%s, cuda_graph=%s.",
+            "Christmas snow-angel demo ready: robot=%s, particles=%d, render_mode=%s, surface_tris=%d, "
+            "render_grains=%d (%dx), voxel=%.3f m, adaptive_mpm=%s, cuda_graph=%s.",
             robot_path.name,
             total_particles,
+            render_mode,
+            ui_state["surface_tris"],
             ui_state["grain_count"],
             ui_state["grains_per_particle"],
             args_cli.voxel_size,
@@ -2429,7 +2694,9 @@ def main() -> None:
             scene.write_data_to_sim()
             backend.forward()
             controller.reset_snow()
-            if grain_renderer is not None:
+            if surface_renderer is not None:
+                ui_state["surface_tris"] = surface_renderer.update()
+            elif grain_renderer is not None:
                 grain_renderer.update()
             sim_time = 0.0
             ui_state["status"] = choreography_status(0.0, choreo_cfg)
@@ -2478,6 +2745,8 @@ def main() -> None:
                 ui_state["status"] = choreography_status(sim_time, choreo_cfg)
                 if step_count % 15 == 0:
                     ui_state["stats"] = controller.get_stats()
+                    if surface_renderer is not None:
+                        ui_state["surface_tris"] = surface_renderer.triangle_count
 
                 if sim.is_rendering:
                     sim.render()
