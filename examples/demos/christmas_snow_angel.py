@@ -57,11 +57,13 @@ DEFAULT_ROBOT_CANDIDATES: tuple[Path, ...] = (
 )
 
 FPS = 60.0
-PARTICLES_PER_VOXEL_AXIS = 2.0
-DEFAULT_VOXEL_SIZE = 0.032
+DEFAULT_PARTICLES_PER_CELL = 3.0
+PARTICLES_PER_VOXEL_AXIS = DEFAULT_PARTICLES_PER_CELL
+DEFAULT_VOXEL_SIZE = 0.036
 DEFAULT_SNOW_THICKNESS = 0.15
 DEFAULT_BED_HALF_EXTENT = 1.38
-DEFAULT_GRAINS_PER_PARTICLE = 8
+DEFAULT_GRAINS_PER_PARTICLE = 5
+DEFAULT_COLLIDER_BASIS = "pic256"
 
 ROBOT_PATTERN = r"/World/envs/env_.*/Robot"
 MPM_GROUND_PATTERN = r"/World/envs/env_.*/MPMGround"
@@ -255,9 +257,9 @@ def snow_terrain_height(
     y_arr = np.asarray(y, dtype=np.float64)
     d = np.maximum(np.abs(x_arr) - half_extent, np.abs(y_arr) - half_extent)
 
-    # Smooth rim ramp inside the plot margin (-0.14..-0.02 m) so the terrain is already flush with
-    # the undisturbed snow surface before d = 0, sealing any dark hairline along the front edge.
-    rim_blend = _smoothstep(-0.14, -0.02, d)
+    # Smooth rim ramp inside the plot margin (-0.14..-0.035 m) so the terrain is already flush with
+    # the undisturbed snow surface well before d = 0, sealing any dark hairline along the edges/corners.
+    rim_blend = _smoothstep(-0.14, -0.035, d)
     base_z = -0.02 + (snow_thickness + 0.005 + 0.02) * rim_blend
 
     # Gentle wind-sculpted near-field snowdrifts just outside the plot.
@@ -1038,7 +1040,7 @@ class AdaptiveMPMController:
         self,
         *,
         min_capacity_fraction: float = 0.35,
-        headroom_factor: float = 1.6,
+        headroom_factor: float = 1.85,
     ) -> bool:
         """Shrink the bounded particle working set once outer snow has slept."""
         if not self._adaptive_enabled or self._solver is None or self.working_set_tightened:
@@ -1076,6 +1078,35 @@ class AdaptiveMPMController:
         )
         return True
 
+    def recover_from_overflow(self, exc: RuntimeError) -> bool:
+        """Expand bounded working-set capacity if ``exc`` is an MPM working-set overflow error."""
+        if not self._adaptive_enabled or self._solver is None:
+            return False
+        current_cap = getattr(self._solver, "particle_working_set_capacity", None)
+        if current_cap is None:
+            return False
+        match = _OVERFLOW_RE.search(str(exc))
+        if match is None:
+            return False
+        required = int(match.group(1))
+        new_cap = self._round_capacity(int(math.ceil(required * 1.35)))
+        if new_cap <= current_cap:
+            return False
+        logger.warning(
+            "Adaptive MPM working set overflow (required=%d); expanding capacity to %d / %d and recapturing.",
+            required,
+            new_cap,
+            self._total_particles,
+        )
+        self._backend.invalidate_graph()
+        self._solver.set_particle_working_set(
+            self._mpm_entry_state(),
+            particle_capacity=new_cap,
+            page_size=self._page_size,
+        )
+        self.working_set_tightened = new_cap < self._total_particles
+        return True
+
     def check_and_recover_overflow(self) -> bool:
         """Check for bounded working-set overflow and expand capacity outside graph capture."""
         if not self._adaptive_enabled or self._solver is None:
@@ -1087,27 +1118,9 @@ class AdaptiveMPMController:
             self._solver.check_particle_working_set_status()
             return False
         except RuntimeError as exc:
-            match = _OVERFLOW_RE.search(str(exc))
-            if match is None:
-                raise
-            required = int(match.group(1))
-            new_cap = self._round_capacity(int(math.ceil(required * 1.35)))
-            if new_cap <= current_cap:
-                raise
-            logger.warning(
-                "Adaptive MPM working set overflow (required=%d); expanding capacity to %d / %d and recapturing.",
-                required,
-                new_cap,
-                self._total_particles,
-            )
-            self._backend.invalidate_graph()
-            self._solver.set_particle_working_set(
-                self._mpm_entry_state(),
-                particle_capacity=new_cap,
-                page_size=self._page_size,
-            )
-            self.working_set_tightened = new_cap < self._total_particles
-            return True
+            if self.recover_from_overflow(exc):
+                return True
+            raise
 
     def reset_snow(self) -> None:
         """Restore the pristine snow bed and clear solver history safely outside CUDA graph capture."""
@@ -1169,6 +1182,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_VOXEL_SIZE,
         help=f"MPM sparse-grid voxel size [m]. Defaults to {DEFAULT_VOXEL_SIZE:g}.",
+    )
+    parser.add_argument(
+        "--particles_per_cell",
+        "--particles-per-cell",
+        "--ppc",
+        dest="particles_per_cell",
+        type=float,
+        default=DEFAULT_PARTICLES_PER_CELL,
+        help=(
+            "Physics particles per voxel axis (ppc^3 per cell); higher values produce smaller, finer snow "
+            f"particles. Defaults to {DEFAULT_PARTICLES_PER_CELL:g}."
+        ),
+    )
+    parser.add_argument(
+        "--collider_basis",
+        "--collider-basis",
+        dest="collider_basis",
+        type=str,
+        default=DEFAULT_COLLIDER_BASIS,
+        help=f"Implicit-MPM collider basis (e.g. pic256, Q1). Defaults to {DEFAULT_COLLIDER_BASIS!r}.",
     )
     parser.add_argument(
         "--snow_thickness",
@@ -1554,11 +1587,69 @@ def _make_snow_visualizer_cls():
     return _SnowAngelGLVisualizer, _SnowAngelBackendCfg
 
 
+def _enable_visual_mesh_mpm_colliders(
+    model: Any,
+    *,
+    body_substring: str = "Robot",
+    collider_margin: float = 0.002,
+    collider_friction: float = 0.50,
+) -> tuple[int, int]:
+    """Switch MPM particle collisions on matching robot bodies to their exact visual meshes.
+
+    Leaves ``ShapeFlags.COLLIDE_SHAPES`` (used by MJWarp rigid contacts) and ``ShapeFlags.VISIBLE``
+    (used by rendering) untouched so only snow-particle collision queries target the visual geometry.
+    """
+    import newton
+
+    flags = model.shape_flags.numpy().copy()
+    types = model.shape_type.numpy()
+    bodies = model.shape_body.numpy()
+    margins = model.shape_margin.numpy().copy()
+    mus = model.shape_material_mu.numpy().copy()
+
+    vis_flag = int(newton.ShapeFlags.VISIBLE)
+    col_part_flag = int(newton.ShapeFlags.COLLIDE_PARTICLES)
+    mesh_type = int(newton.GeoType.MESH)
+
+    vis_mask = (flags & vis_flag) > 0
+    robot_vis_bodies: set[int] = set()
+    for s in range(len(flags)):
+        b = int(bodies[s])
+        if b < 0:
+            continue
+        if body_substring in model.body_label[b] and vis_mask[s] and int(types[s]) == mesh_type:
+            robot_vis_bodies.add(b)
+
+    if not robot_vis_bodies:
+        return 0, 0
+
+    enabled = 0
+    disabled = 0
+    for s in range(len(flags)):
+        b = int(bodies[s])
+        if b not in robot_vis_bodies:
+            continue
+        if vis_mask[s] and int(types[s]) == mesh_type:
+            flags[s] |= col_part_flag
+            margins[s] = collider_margin
+            mus[s] = collider_friction
+            enabled += 1
+        elif (flags[s] & col_part_flag) > 0:
+            flags[s] &= ~col_part_flag
+            disabled += 1
+
+    model.shape_flags.assign(flags)
+    model.shape_margin.assign(margins)
+    model.shape_material_mu.assign(mus)
+    return enabled, disabled
+
+
 def _make_mpm_solver_cfg(
     *,
     voxel_size: float,
     adaptive_enabled: bool,
     grains_per_particle: int = DEFAULT_GRAINS_PER_PARTICLE,
+    collider_basis: str = DEFAULT_COLLIDER_BASIS,
 ) -> Any:
     """Create the MPM solver config with optional adaptive topology reuse and passive render grains."""
     from isaaclab_newton.physics import MPMSolverCfg
@@ -1584,15 +1675,15 @@ def _make_mpm_solver_cfg(
         "integration_scheme": "pic",
         "strain_basis": "P0",
         "velocity_basis": "Q1",
-        "collider_basis": "Q1",
+        "collider_basis": collider_basis,
         "collider_velocity_mode": "forward",
         "air_drag": 0.02,
         "project_outside_colliders": False,
         "separate_worlds": True,
     }
 
-    if not adaptive_enabled and grains == 0:
-        return MPMSolverCfg(**common_kwargs)
+    # Always use the custom builder subclass so visual-mesh MPM colliders and initial Jp
+    # reset semantics are preserved regardless of adaptive-MPM or render-grain flags.
 
     class _SnowAngelSolverImplicitMPM(SolverImplicitMPM):
         """Implicit MPM solver that advects passive snow rendering grains inside every substep."""
@@ -1650,6 +1741,13 @@ def _make_mpm_solver_cfg(
         solver_class = _SnowAngelSolverImplicitMPM
 
         def build(self, model, mode, env_template):
+            enabled, disabled = _enable_visual_mesh_mpm_colliders(model)
+            if enabled > 0:
+                logger.info(
+                    "Enabled %d visual-mesh robot colliders for MPM snow (replaced %d primitive proxies).",
+                    enabled,
+                    disabled,
+                )
             config = mpm_solver_config(self.cfg)
             if adaptive_enabled and hasattr(config, "reuse_grid_topology"):
                 config.reuse_grid_topology = True
@@ -1676,6 +1774,7 @@ def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> A
         voxel_size=args_cli.voxel_size,
         adaptive_enabled=adaptive_enabled,
         grains_per_particle=grains_per_particle,
+        collider_basis=args_cli.collider_basis,
     )
 
     solver_cfg = CouplerProxyCfg(
@@ -1747,6 +1846,7 @@ def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> A
             solver_cfg=solver_cfg,
             num_substeps=1,
             use_cuda_graph=not args_cli.disable_cuda_graph,
+            load_visual_shapes=True,
         ),
     )
 
@@ -1765,10 +1865,11 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
     from isaaclab.utils import configclass
 
     voxel_size = float(args_cli.voxel_size)
+    particles_per_cell = float(getattr(args_cli, "particles_per_cell", DEFAULT_PARTICLES_PER_CELL))
     snow_thickness = float(args_cli.snow_thickness)
     half_extent = float(args_cli.bed_half_extent)
-    particle_spacing = voxel_size / PARTICLES_PER_VOXEL_AXIS
-    jitter_width = 0.55 * particle_spacing
+    particle_spacing = voxel_size / particles_per_cell
+    jitter_width = 0.30 * particle_spacing
 
     collision_props = [
         sim_utils.UsdPhysicsCollisionCfg(collision_enabled=True),
@@ -1907,7 +2008,7 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                 lower=(-half_extent, -half_extent, 0.0),
                 upper=(half_extent, half_extent, snow_thickness),
                 voxel_size=voxel_size,
-                particles_per_cell=PARTICLES_PER_VOXEL_AXIS,
+                particles_per_cell=particles_per_cell,
                 particle_placement="cell_center",
                 jitter=jitter_width,
                 material=MPMParticleMaterialCfg(
@@ -2197,8 +2298,13 @@ def main() -> None:
                 _apply_robot_targets(robot, targets, joint_lookup, target_buf)
                 scene.write_data_to_sim()
 
-                sim.step(render=False)
-                controller.check_and_recover_overflow()
+                try:
+                    sim.step(render=False)
+                    controller.check_and_recover_overflow()
+                except RuntimeError as exc:
+                    if not controller.recover_from_overflow(exc):
+                        raise
+                    sim.step(render=False)
                 scene.update(sim_dt)
 
                 sim_time += sim_dt

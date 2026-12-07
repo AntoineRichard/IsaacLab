@@ -472,3 +472,49 @@ def test_snow_terrain_height_and_visual_only_spawner(demo):
         assert not prim.HasAPI(UsdPhysics.CollisionAPI)
         assert not prim.HasAPI(UsdPhysics.RigidBodyAPI)
         assert not prim.HasAPI(UsdPhysics.ArticulationRootAPI)
+
+
+def test_visual_mesh_mpm_colliders_and_cli_defaults(demo):
+    """Visual-mesh MPM collider switching must affect only COLLIDE_PARTICLES on matching robot bodies."""
+    import newton
+
+    class _Buf:
+        def __init__(self, arr: np.ndarray):
+            self._arr = np.array(arr, copy=True)
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+        def assign(self, data: np.ndarray) -> None:
+            self._arr = np.array(data, copy=True)
+
+    vis = int(newton.ShapeFlags.VISIBLE)
+    cs = int(newton.ShapeFlags.COLLIDE_SHAPES)
+    cp = int(newton.ShapeFlags.COLLIDE_PARTICLES)
+    mesh = int(newton.GeoType.MESH)
+    box = int(newton.GeoType.BOX)
+
+    # Shape 0: robot visual mesh (starts VIS only)
+    # Shape 1: robot primitive collider (starts CS|CP)
+    # Shape 2: ground box collider (starts VIS|CS|CP, must remain untouched)
+    fake_model = SimpleNamespace(
+        shape_flags=_Buf(np.array([vis, cs | cp, vis | cs | cp], dtype=np.int32)),
+        shape_type=_Buf(np.array([mesh, box, box], dtype=np.int32)),
+        shape_body=_Buf(np.array([0, 0, 1], dtype=np.int32)),
+        shape_margin=_Buf(np.array([0.0, 0.01, 0.01], dtype=np.float32)),
+        shape_material_mu=_Buf(np.array([0.2, 0.8, 0.75], dtype=np.float32)),
+        body_label=["/World/envs/env_0/Robot/torso_link", "/World/envs/env_0/MPMGround"],
+    )
+
+    enabled, disabled = demo._enable_visual_mesh_mpm_colliders(fake_model)
+    assert (enabled, disabled) == (1, 1)
+
+    flags = fake_model.shape_flags.numpy()
+    assert flags[0] == (vis | cp)  # visual mesh gains COLLIDE_PARTICLES only (not COLLIDE_SHAPES)
+    assert flags[1] == cs  # primitive proxy keeps COLLIDE_SHAPES for MJWarp, drops COLLIDE_PARTICLES
+    assert flags[2] == (vis | cs | cp)  # MPMGround untouched
+
+    args = demo.build_parser().parse_args([])
+    assert args.particles_per_cell == demo.DEFAULT_PARTICLES_PER_CELL == 3.0
+    assert args.collider_basis == demo.DEFAULT_COLLIDER_BASIS == "pic256"
+    assert args.grains_per_particle == demo.DEFAULT_GRAINS_PER_PARTICLE == 5
