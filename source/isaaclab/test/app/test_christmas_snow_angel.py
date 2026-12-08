@@ -526,14 +526,14 @@ def test_visual_mesh_mpm_colliders_and_cli_defaults(demo):
     assert flags[2] == (vis | cp)
     assert flags[3] == vis
     assert flags[4] == (vis | cs | cp)
-    assert np.isclose(fake_model.shape_margin.numpy()[1], 0.006)
-    assert np.isclose(fake_model.shape_margin.numpy()[2], 0.006)
+    assert np.isclose(fake_model.shape_margin.numpy()[1], 0.010)
+    assert np.isclose(fake_model.shape_margin.numpy()[2], 0.010)
     assert np.isclose(fake_model.shape_material_mu.numpy()[1], 0.02)
     assert np.isclose(fake_model.shape_material_mu.numpy()[2], 0.02)
     assert np.isclose(fake_model.shape_material_mu.numpy()[4], 0.75)
 
     args = demo.build_parser().parse_args([])
-    assert args.render_mode == demo.DEFAULT_RENDER_MODE == "surface"
+    assert args.render_mode == demo.DEFAULT_RENDER_MODE == "grains"
     assert np.isclose(args.surface_voxel_size, demo.DEFAULT_SURFACE_VOXEL_SIZE)
     assert args.grains_per_particle == demo.DEFAULT_GRAINS_PER_PARTICLE
     assert args.collider_basis == demo.DEFAULT_COLLIDER_BASIS

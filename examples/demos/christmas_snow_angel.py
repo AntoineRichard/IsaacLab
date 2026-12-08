@@ -64,9 +64,9 @@ DEFAULT_SNOW_THICKNESS = 0.21
 DEFAULT_BED_HALF_EXTENT_X = 1.06
 DEFAULT_BED_HALF_EXTENT_Y = 1.26
 DEFAULT_BED_HALF_EXTENT = DEFAULT_BED_HALF_EXTENT_Y
-DEFAULT_RENDER_MODE = "surface"
+DEFAULT_RENDER_MODE = "grains"
 DEFAULT_SURFACE_VOXEL_SIZE = 0.011
-DEFAULT_GRAINS_PER_PARTICLE = 8
+DEFAULT_GRAINS_PER_PARTICLE = 6
 DEFAULT_COLLIDER_BASIS = "pic256"
 
 ROBOT_PATTERN = r"/World/envs/env_.*/Robot"
@@ -76,12 +76,10 @@ SNOW_ENTRY = "snow"
 
 # Crisp bright snow color matching the winter palette.
 SNOW_COLOR = (0.96, 0.98, 1.00)
-# Snow rheology: weighty, compressible cohesive snow that packs down cleanly under the limbs.
-# Newton implicit-MPM hardening scales yield_pressure and yield_stress by sinh(-hardening * log(Jp)),
-# so particles must start below Jp = 1.0 (as in Newton example_mpm_snow_ball) to avoid zero initial
-# yield strength and cohesionless foam.
-SNOW_DENSITY = 520.0
-SNOW_INITIAL_JP = 0.90
+# Snow rheology: dry, loose, powdery winter snow (zero cohesion, zero butter-like hardening)
+# that crumbles and tumbles into soft berms around the limbs instead of self-attaching.
+SNOW_DENSITY = 280.0
+SNOW_INITIAL_JP = 1.0
 
 # Supine orientation (x, y, z, w): Ry(-pi/2) rotates standing +X (face) -> +Z (up) and +Z (head) -> -X.
 SUPINE_ROOT_ROT: tuple[float, float, float, float] = (
@@ -268,7 +266,7 @@ def snow_terrain_height(
     # Smooth rim ramp inside the plot margin (-0.14..-0.035 m) so the terrain sits flush with
     # the settled MPM snow surface well before d = 0, hiding the perimeter seam.
     rim_blend = _smoothstep(-0.14, -0.035, d)
-    base_z = -0.02 + (snow_thickness - 0.002 + 0.02) * rim_blend
+    base_z = -0.004 + (snow_thickness - 0.002 + 0.004) * rim_blend
 
     # Gentle wind-sculpted near-field snowdrifts just outside the plot.
     w_drift = _smoothstep(0.06, 1.5, d)
@@ -1401,23 +1399,18 @@ def _sample_stratified_snow_grains(
     radii: wp.array[float],
     grains: wp.array2d[wp.vec3],
 ):
-    """Stratified low-discrepancy grain sampling inside each particle's projection sphere.
+    """Organic 3D-ball grain sampling inside each particle's support sphere.
 
-    Unlike pure uniform cube sampling, a toroidally shifted R3 quasirandom sequence avoids
-    Poisson pinholes on undisturbed snow while keeping every grain inside ``||offset|| <= r``
-    so waking sleeping snow produces no projection pop.
+    Uniform rejection-free spherical sampling avoids regular Cartesian lattice rows while
+    keeping every grain inside ``||offset|| <= r`` so waking sleeping snow never pops.
     """
     pid, k = wp.tid()
-    rng = wp.rand_init(pid * 977 + 1337)
-    fk = float(k + 1)
-    u0 = wp.frac(wp.randf(rng) + fk * 0.8191725134)
-    u1 = wp.frac(wp.randf(rng) + fk * 0.6710436067)
-    u2 = wp.frac(wp.randf(rng) + fk * 0.5497004779)
-    offset = wp.vec3(2.0 * u0 - 1.0, 2.0 * u1 - 1.0, 2.0 * u2 - 1.0) * (0.85 * radii[pid])
-    max_r = 0.96 * radii[pid]
-    norm = wp.length(offset)
-    if norm > max_r and norm > 0.0:
-        offset = offset * (max_r / norm)
+    rng = wp.rand_init(pid * 2654435761 + k * 97531 + 1337)
+    u = wp.randf(rng) * 2.0 - 1.0
+    theta = wp.randf(rng) * 6.283185307
+    rad = wp.pow(wp.randf(rng), 1.0 / 3.0) * (0.98 * radii[pid])
+    s = wp.sqrt(wp.max(0.0, 1.0 - u * u))
+    offset = wp.vec3(s * wp.cos(theta), s * wp.sin(theta), u) * rad
     grains[pid, k] = particles[pid] + offset
 
 
@@ -1432,20 +1425,22 @@ def _gather_snow_grains(
     widths: wp.array[float],
     colors: wp.array[wp.vec3],
 ):
-    """Flatten per-particle passive snow grains into contiguous GPU render buffers."""
+    """Flatten per-particle snow grains with multi-scale organic radii into GPU render buffers."""
     i, j = wp.tid()
     k = grains.shape[1]
     index = i * k + j
     points[index] = grains[i, j]
-    # Preserve aggregate snow volume with slight overlap so fine grains blend into soft powder.
+    # Multi-scale radius distribution blends fine crystals with softer overlapping puffs so
+    # undisturbed powder has no uniform polka-dot pattern or dark inter-sphere pinholes.
     radius_scale = wp.pow(1.0 / float(k), 1.0 / 3.0)
-    r = radius_overlap * radii[i] * radius_scale
+    rng = wp.rand_init(index * 747796405 + 2891336453)
+    size_jitter = 0.80 + 0.50 * wp.pow(wp.randf(rng), 1.2)
+    r = radius_overlap * size_jitter * radii[i] * radius_scale
     result_radii[index] = r
     widths[index] = 2.0 * r
-    rng = wp.rand_init(index + 1337)
-    shade = 0.94 + 0.06 * wp.randf(rng)
+    shade = 0.96 + 0.04 * wp.randf(rng)
     # Subtle snow-crystal glint on a small fraction of grains.
-    if wp.randf(rng) > 0.95:
+    if wp.randf(rng) > 0.93:
         colors[index] = wp.vec3(1.0, 1.0, 1.0)
     else:
         colors[index] = wp.vec3(
@@ -1486,20 +1481,20 @@ def _create_snow_material(stage: Any, path: str) -> Any:
     mdl_shader.SetSourceAsset(Sdf.AssetPath("OmniSurface.mdl"), "mdl")
     mdl_shader.SetSourceAssetSubIdentifier("OmniSurface", "mdl")
     mdl_shader.CreateInput("diffuse_reflection_weight", Sdf.ValueTypeNames.Float).Set(1.0)
-    mdl_shader.CreateInput("diffuse_reflection_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.985, 0.992, 1.0))
-    mdl_shader.CreateInput("diffuse_reflection_roughness", Sdf.ValueTypeNames.Float).Set(0.90)
+    mdl_shader.CreateInput("diffuse_reflection_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.99, 0.995, 1.0))
+    mdl_shader.CreateInput("diffuse_reflection_roughness", Sdf.ValueTypeNames.Float).Set(0.95)
     mdl_shader.CreateInput("metalness", Sdf.ValueTypeNames.Float).Set(0.0)
-    mdl_shader.CreateInput("specular_reflection_weight", Sdf.ValueTypeNames.Float).Set(0.18)
-    mdl_shader.CreateInput("specular_reflection_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.97, 0.99, 1.0))
-    mdl_shader.CreateInput("specular_reflection_roughness", Sdf.ValueTypeNames.Float).Set(0.28)
+    mdl_shader.CreateInput("specular_reflection_weight", Sdf.ValueTypeNames.Float).Set(0.10)
+    mdl_shader.CreateInput("specular_reflection_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.98, 0.995, 1.0))
+    mdl_shader.CreateInput("specular_reflection_roughness", Sdf.ValueTypeNames.Float).Set(0.35)
     mdl_shader.CreateInput("specular_reflection_ior", Sdf.ValueTypeNames.Float).Set(1.31)
-    mdl_shader.CreateInput("subsurface_weight", Sdf.ValueTypeNames.Float).Set(0.72)
-    mdl_shader.CreateInput("subsurface_transmission_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.93, 0.97, 1.0))
-    mdl_shader.CreateInput("subsurface_scattering_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.64, 0.84, 1.0))
-    mdl_shader.CreateInput("subsurface_scale", Sdf.ValueTypeNames.Float).Set(0.028)
-    mdl_shader.CreateInput("subsurface_anisotropy", Sdf.ValueTypeNames.Float).Set(0.40)
-    mdl_shader.CreateInput("coat_weight", Sdf.ValueTypeNames.Float).Set(0.12)
-    mdl_shader.CreateInput("coat_roughness", Sdf.ValueTypeNames.Float).Set(0.10)
+    mdl_shader.CreateInput("subsurface_weight", Sdf.ValueTypeNames.Float).Set(0.88)
+    mdl_shader.CreateInput("subsurface_transmission_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.96, 0.985, 1.0))
+    mdl_shader.CreateInput("subsurface_scattering_color", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.76, 0.89, 1.0))
+    mdl_shader.CreateInput("subsurface_scale", Sdf.ValueTypeNames.Float).Set(0.048)
+    mdl_shader.CreateInput("subsurface_anisotropy", Sdf.ValueTypeNames.Float).Set(0.50)
+    mdl_shader.CreateInput("coat_weight", Sdf.ValueTypeNames.Float).Set(0.08)
+    mdl_shader.CreateInput("coat_roughness", Sdf.ValueTypeNames.Float).Set(0.12)
     mdl_shader.CreateInput("coat_ior", Sdf.ValueTypeNames.Float).Set(1.31)
 
     mdl_out = mdl_shader.ConnectableAPI()
@@ -1516,7 +1511,7 @@ class SnowGrainRenderer:
         *,
         model: Any,
         mpm_solver: Any,
-        radius_overlap: float = 1.18,
+        radius_overlap: float = 1.62,
     ) -> None:
         if getattr(mpm_solver, "grains", None) is None:
             raise ValueError("SnowGrainRenderer requires an MPM solver with passive grains enabled.")
@@ -1855,7 +1850,7 @@ def _enable_visual_mesh_mpm_colliders(
     model: Any,
     *,
     body_substring: str = "Robot",
-    collider_margin: float = 0.006,
+    collider_margin: float = 0.010,
     collider_friction: float = 0.02,
 ) -> tuple[int, int]:
     """Configure watertight MPM particle colliders on matching robot bodies.
@@ -2117,9 +2112,9 @@ def create_sim_cfg(args_cli: argparse.Namespace, *, adaptive_enabled: bool) -> A
     _, snow_backend_cfg_cls = _make_snow_visualizer_cls()
     show_raw_particles = render_mode == "particles"
     rtx_snow_settings = {
-        "omni:rtx:rtpt:spp": ("Int", 4),
-        "omni:rtx:rtpt:maxBounces": ("UInt", 6),
-        "omni:rtx:rtpt:extraSpecularAndTransmissiveBounces": ("UInt", 3),
+        "omni:rtx:rtpt:spp": ("Int", 6),
+        "omni:rtx:rtpt:maxBounces": ("UInt", 12),
+        "omni:rtx:rtpt:extraSpecularAndTransmissiveBounces": ("UInt", 4),
     }
 
     return sim_utils.SimulationCfg(
@@ -2174,7 +2169,7 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
         half_extent_x = float(getattr(args_cli, "bed_half_extent_x", DEFAULT_BED_HALF_EXTENT_X))
         half_extent_y = float(getattr(args_cli, "bed_half_extent_y", DEFAULT_BED_HALF_EXTENT_Y))
     particle_spacing = voxel_size / particles_per_cell
-    jitter_width = 0.75 * particle_spacing
+    jitter_width = 1.0 * particle_spacing
 
     collision_props = [
         sim_utils.UsdPhysicsCollisionCfg(collision_enabled=True),
@@ -2205,13 +2200,13 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
     # Center head (-0.42 m from pelvis) and feet (+0.78 m from pelvis) around x = 0,
     # with the lower half of the torso and limbs seated deeply into the snow bed while
     # keeping the upper profile clear so multi-cycle sweeps carve crisp wings without burial.
-    robot_init_pos = (-0.08, 0.0, snow_thickness + 0.062)
+    robot_init_pos = (-0.08, 0.0, snow_thickness + 0.056)
 
     # Rotate logos upright around Z (x, y, z, w) so they face CAMERA_EYE cleanly along a shared baseline.
     _logo_yaw = math.radians(83.5)
     logo_rot_face_cam = (0.0, 0.0, math.sin(0.5 * _logo_yaw), math.cos(0.5 * _logo_yaw))
     _logo_bx, _logo_by = math.cos(_logo_yaw), math.sin(_logo_yaw)
-    _logo_base_x = -half_extent_x - 0.24
+    _logo_base_x = -half_extent_x - 0.32
     _il_x, _il_y = _logo_base_x - 0.28 * _logo_bx, -0.28 * _logo_by
     _nv_x, _nv_y = _logo_base_x + 0.78 * _logo_bx, 0.78 * _logo_by
     _il_z = (
@@ -2398,15 +2393,15 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                 jitter=jitter_width,
                 material=MPMParticleMaterialCfg(
                     density=SNOW_DENSITY,
-                    young_modulus=2.5e5,
+                    young_modulus=9.0e4,
                     poisson_ratio=0.15,
-                    friction=0.74,
-                    damping=0.015,
-                    yield_pressure=2.2e3,
+                    friction=0.54,
+                    damping=0.01,
+                    yield_pressure=650.0,
                     tensile_yield_ratio=0.0,
                     yield_stress=0.0,
-                    hardening=2.2,
-                    softening_rate=0.20,
+                    hardening=0.0,
+                    softening_rate=0.0,
                     dilatancy=0.0,
                     viscosity=0.0,
                 ),
