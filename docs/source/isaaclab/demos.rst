@@ -109,6 +109,14 @@ with the :ref:`optional extras <installation-optional-extras>` required by the d
          <span>Newton Block and Tackle</span>
        </button>
        <button type="button" class="demo-card" aria-pressed="false"
+               data-demo-name="Christmas Atelier" data-demo-id="christmas-atelier"
+               data-demo-physics="newton_vbd" data-demo-fixed-physics="true"
+               data-demo-visualizers="newton_gl,newton_rtx"
+               data-demo-description="Watch a scripted Franka FR3 fill a sewn stocking with wrapped candies.">
+         <img src="../../_static/demos/christmas_atelier.jpg" alt="Franka carrying a wrapped candy toward a knitted stocking" loading="lazy">
+         <span>Christmas Atelier</span>
+       </button>
+       <button type="button" class="demo-card" aria-pressed="false"
                data-demo-name="Snowball Smash" data-demo-id="snowball-smash"
                data-demo-physics="newton_mpm" data-demo-fixed-physics="true"
                data-demo-visualizers="newton,rerun,viser"
