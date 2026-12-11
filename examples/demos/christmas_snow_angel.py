@@ -76,10 +76,12 @@ SNOW_ENTRY = "snow"
 
 # Crisp bright snow color matching the winter palette.
 SNOW_COLOR = (0.96, 0.98, 1.00)
-# Snow rheology: dry, loose, powdery winter snow (zero cohesion, zero butter-like hardening)
-# that crumbles and tumbles into soft berms around the limbs instead of self-attaching.
+# Snow rheology: Disney Stomakhin 2013 / Gaume 2018-inspired alpine powder mapped onto Newton's
+# implicit Cam-Clay/Drucker-Prager law: light initial cohesion holds a smooth velvety snowpack,
+# compression hardens Jp into crisp compacted troughs, and shear dilatancy softens displaced
+# snow back toward Jp -> 1.0 so berms fracture and crumble cleanly instead of curling like butter.
 SNOW_DENSITY = 280.0
-SNOW_INITIAL_JP = 1.0
+SNOW_INITIAL_JP = 0.985
 
 # Supine orientation (x, y, z, w): Ry(-pi/2) rotates standing +X (face) -> +Z (up) and +Z (head) -> -X.
 SUPINE_ROOT_ROT: tuple[float, float, float, float] = (
@@ -2200,7 +2202,7 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
     # Center head (-0.42 m from pelvis) and feet (+0.78 m from pelvis) around x = 0,
     # with the lower half of the torso and limbs seated deeply into the snow bed while
     # keeping the upper profile clear so multi-cycle sweeps carve crisp wings without burial.
-    robot_init_pos = (-0.08, 0.0, snow_thickness + 0.056)
+    robot_init_pos = (-0.08, 0.0, snow_thickness + 0.041)
 
     # Rotate logos upright around Z (x, y, z, w) so they face CAMERA_EYE cleanly along a shared baseline.
     _logo_yaw = math.radians(83.5)
@@ -2393,16 +2395,17 @@ def create_scene_cfg(args_cli: argparse.Namespace, *, robot_path: Path) -> Any:
                 jitter=jitter_width,
                 material=MPMParticleMaterialCfg(
                     density=SNOW_DENSITY,
-                    young_modulus=9.0e4,
-                    poisson_ratio=0.15,
-                    friction=0.54,
+                    young_modulus=1.1e5,
+                    poisson_ratio=0.18,
+                    friction=0.50,
                     damping=0.01,
-                    yield_pressure=650.0,
-                    tensile_yield_ratio=0.0,
+                    yield_pressure=6.5e3,
+                    tensile_yield_ratio=0.06,
                     yield_stress=0.0,
-                    hardening=0.0,
-                    softening_rate=0.0,
-                    dilatancy=0.0,
+                    hardening=5.5,
+                    hardening_rate=1.0,
+                    softening_rate=3.0,
+                    dilatancy=0.50,
                     viscosity=0.0,
                 ),
                 visual_color=SNOW_COLOR,
