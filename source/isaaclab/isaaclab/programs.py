@@ -129,6 +129,12 @@ DEMOS = (
         "examples/demos/rizon_sharpa_coffee.py",
         "Scoop, dissolve and stir coffee using IK (external Rizon/Sharpa robot assets required).",
     ),
+    ProgramSpec(
+        "christmas-snow-angel",
+        "examples/demos/christmas_snow_angel.py",
+        "Carve a snow angel in adaptive Newton MPM snow with an Agile One S humanoid.",
+        extras=("ovrtx",),
+    ),
 )
 
 
