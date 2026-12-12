@@ -220,7 +220,7 @@ task configuration, output configuration, and launcher configuration.
        directory and formatter set.
    * - ``launcher``
      - :class:`~isaaclab.benchmark.BenchmarkLauncherConfig` controlling device,
-       cameras, visualizers, Kit, livestream, and logging options.
+       cameras, visualizers, Kit, and logging options.
 
 .. list-table:: Workflow-specific fields
    :header-rows: 1
@@ -250,9 +250,9 @@ supported options. ``backend_args`` bypasses the common request contract.
 See the :mod:`isaaclab.benchmark` API reference for the exhaustive field list.
 
 An empty ``visualizers`` tuple explicitly disables every visualizer. ``None``
-preserves task and environment defaults. Enabling cameras, rendering,
-livestreaming, deterministic behavior, or animation recording changes the
-workload and must be kept identical across compared runs.
+preserves task and environment defaults. Enabling cameras, rendering, or
+deterministic behavior changes the workload and must be kept identical across
+compared runs.
 
 Choose output formats
 ---------------------
@@ -495,7 +495,7 @@ MJWarp/VBD configuration records ``["newton_mjwarp", "newton_vbd"]`` and
 ``"proxy"``. ``physics_backend`` retains the existing Kamino-before-MJWarp
 precedence for mixed configurations.
 
-The performance smoke gate includes solver and coupling identity in composite
+The performance regression gate includes solver and coupling identity in composite
 workload contracts. Single-solver contracts retain their existing shape, so
 older single-solver baselines remain comparable. Older composite bundles lack
 the additional identity and cannot be pooled with the new composite contracts.
