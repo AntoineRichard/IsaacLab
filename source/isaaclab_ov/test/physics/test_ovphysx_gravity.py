@@ -85,9 +85,9 @@ def test_gravity_event_changes_rigid_body_motion(device: str, monkeypatch: pytes
 
         set_gravity((0.0, 0.0, -9.81))
         # -9.81 is not exactly representable in float32; repeating it must still hit the cache.
-        ordinal = sim.backend_manager.backend.scene.ordinal
+        ordinal = sim.backend_manager.backend.ordinal
         set_gravity((0.0, 0.0, -9.81))
-        assert sim.backend_manager.backend.scene.ordinal == ordinal
+        assert sim.backend_manager.backend.ordinal == ordinal
         # Changing scene gravity does not wake sleeping PhysX actors. Reset terms
         # write body state after gravity randomization, so mirror that wake-up here.
         root_velocity = torch.zeros((1, 6), device=sim.device)

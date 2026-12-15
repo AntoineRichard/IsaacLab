@@ -878,7 +878,7 @@ def test_physics_readiness_preserves_priorities_and_stage_writes_across_resets(m
                 binding.read(poses)
                 assert wp.to_torch(poses).isfinite().all()
             if shared:
-                assert not manager.backend.scene.render_copies_pending
+                assert not manager.backend.render_copies_pending
             # A public callback may author a control ordinal immediately. Deferred render
             # copies must already be sealed, including after a forced runtime rebuild.
             manager.set_gravity((0.0, 0.0, -3.72))

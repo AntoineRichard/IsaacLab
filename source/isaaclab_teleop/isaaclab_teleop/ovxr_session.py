@@ -380,7 +380,7 @@ class OvxrSessionBootstrap:
 
         The session calls this when its retirement fails or is refused while the lease is still held, so
         a live or unproved render owner may still use the pair. The simulation then closes the
-        renderer's native engine and the ``OvstageBackend`` that own it. Moving the native renderer out of
+        renderer's native engine and the ``OvBackend`` that own it. Moving the native renderer out of
         the former and the Stage's resources out of the latter leaves both ``close()`` methods nothing to
         destroy; a module-level list holds them instead, so they also outlive this bootstrap and its
         session. Once detached, the pair no longer validates as the renderer's live pair, so the render
@@ -396,7 +396,7 @@ class OvxrSessionBootstrap:
             backend.renderer = None
             backend.attached = False
         if scene is not None and scene is not backend:
-            # OvstageBackend.close() releases the Stage, its paths and their dependent callbacks
+            # OvBackend.close() releases the Stage, its paths and their dependent callbacks
             # (including the engine's detach) through ``resources``.
             retained.extend((scene.resources, scene.stage, scene.paths))
             scene.resources = contextlib.ExitStack()

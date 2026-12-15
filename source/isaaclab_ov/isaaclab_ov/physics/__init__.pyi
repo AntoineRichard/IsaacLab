@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 __all__ = [
+    "OvManager",
     "OvPhysxManager",
     "OvPhysxBackend",
     "OvPhysxCfg",
@@ -12,5 +13,5 @@ __all__ = [
 
 from .ovphysx_backend import OvPhysxBackend
 from .ovphysx_backend_cfg import OvPhysxBackendCfg
-from .ovphysx_manager import OvPhysxManager
+from .ovphysx_manager import OvManager, OvPhysxManager
 from .ovphysx_manager_cfg import OvPhysxCfg

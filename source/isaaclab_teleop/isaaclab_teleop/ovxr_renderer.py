@@ -31,12 +31,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast, final
 import numpy as np
 import ovstage
 import warp as wp
+from isaaclab_ov.backend import OvBackendCfg
 from isaaclab_ov.cloner import ovstage_replicate
 from isaaclab_ov.ovstage_compat import usd_population
 from isaaclab_ov.renderers import OVRTXBackendCfg, OVRTXRendererCfg
 from isaaclab_ov.renderers.ovrtx_usd import build_render_product_as_string
 from isaaclab_ov.stage import (
-    OvstageBackendCfg,
     export_stage_to_string,
     points_tensor_from_warp,
     xform_tensor_from_numpy,
@@ -64,7 +64,7 @@ from .ovxr_scene import (
 )
 
 if TYPE_CHECKING:
-    from isaaclab_ov.stage import OvstageBackend
+    from isaaclab_ov.backend import OvBackend
     from ovrtx import Renderer
     from ovstage import Stage as OvStage
 
@@ -498,7 +498,7 @@ class _OvxrLeaseController:
         renderer = self._renderer
         renderer._reject_ordinary_ovrtx_renderers()
         sim = renderer._sim
-        scene = sim.get_or_create_backend(OvstageBackendCfg(scene_key=renderer.cfg))
+        scene = sim.get_or_create_backend(OvBackendCfg(scene_key=renderer.cfg))
         renderer.backend = sim.get_or_create_backend(
             _OvxrEngineCfg(
                 scene_key=renderer.cfg,
@@ -1052,7 +1052,7 @@ class OvxrRenderer(BaseRenderer):
         self._geometry_timestamp = -1
         self._initialized_scene = False
         self._visual_material_writer_ref: weakref.ReferenceType[_OvxrVisualMaterialWriter] | None = None
-        self.scene: OvstageBackend | None = None
+        self.scene: OvBackend | None = None
         """The renderer's own OVStage, registered with the simulation when the lease creates the pair."""
         self.backend: _OvxrEngine | None = None
         """Native engine that attaches to :attr:`scene`, registered with the simulation after it."""

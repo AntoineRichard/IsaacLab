@@ -48,7 +48,7 @@ from isaaclab.utils import configclass
 from .ovxr_gpu_publication import parse_active_cuda_gpus
 
 if TYPE_CHECKING:
-    from isaaclab_ov.stage import OvstageBackend
+    from isaaclab_ov.backend import OvBackend
 
     from isaaclab.renderers.base_renderer import VisualMaterialBatch
     from isaaclab.renderers.camera_render_spec import CameraRenderSpec
@@ -283,7 +283,7 @@ class _OvxrPanelRenderData:
             self.camera_xform_binding = None
 
 
-def _remove_usd_reference(scene: OvstageBackend, reference: int) -> None:
+def _remove_usd_reference(scene: OvBackend, reference: int) -> None:
     """Publish removal of a private USD reference at the stage's current ordinal."""
     population = usd_population()
     population.remove_usd(scene.stage, reference)

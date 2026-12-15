@@ -27,7 +27,8 @@ pytest.importorskip("ovphysx.types", reason="ovphysx wheel not installed")
 )
 def test_explicit_backends_preserve_native_stage_ownership_and_live_gravity(device, other_device):
     """Simultaneous owners isolate motion, gravity, publications, reload, and close."""
-    from isaaclab_ov.physics import OvPhysxBackend, OvPhysxBackendCfg
+    from isaaclab_ov.backend import OvBackend, OvBackendCfg
+    from isaaclab_ov.physics import OvPhysxBackendCfg
 
     stage_usda = """#usda 1.0
 (defaultPrim = "World"
@@ -65,7 +66,7 @@ def Xform "World" {
         return float(backend.scene_data.transforms.transforms.numpy()[0, 2])
 
     host_pxr = sys.modules["pxr"]
-    first = OvPhysxBackend(OvPhysxBackendCfg(device=device))
+    first = OvBackend(OvBackendCfg(physics=OvPhysxBackendCfg(device=device)))
     first_publication = first.scene_data
     second = None
     try:
@@ -77,7 +78,7 @@ def Xform "World" {
         with pytest.raises(RuntimeError, match="Warm up or step"):
             _ = first_publication.transform_count
         first.warmup()
-        second = OvPhysxBackend(OvPhysxBackendCfg(device=other_device))
+        second = OvBackend(OvBackendCfg(physics=OvPhysxBackendCfg(device=other_device)))
         second.load(scene(other_device, height=20, gravity=0))
         # DirectGPU session discovery requires initialized native physics buffers.
         second.warmup()

@@ -24,7 +24,7 @@ from isaaclab_ov.sim.views.ovphysx_view import OvPhysxView
 if TYPE_CHECKING:
     from isaaclab.scene_data.deformable_discovery import DeformableStageEntry
 
-    from .ovphysx_backend import OvPhysxBackend
+    from isaaclab_ov.backend import OvBackend
 
 __all__ = ["OvPhysxSceneDataBackend"]
 
@@ -45,17 +45,17 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
                 DeprecationWarning,
                 stacklevel=2,
             )
-        self.backend: OvPhysxBackend | None = None
+        self.backend: OvBackend | None = None
         """Native runtime this publication reads, bound on the first read after its stage is ready."""
         self._transforms = TimestampedBuffer(SceneDataFormat.Transform())
         self.transforms_timestamp = 0
         self.geometry_timestamp = 0
         self._geometry = TimestampedBuffer()
         self._deformable_bindings: list[tuple[OvPhysxView, Any, wp.array]] = []
-        self._pending_setup: tuple[OvPhysxBackend, str, Sequence[DeformableStageEntry] | None] | None = None
+        self._pending_setup: tuple[OvBackend, str, Sequence[DeformableStageEntry] | None] | None = None
 
     def _defer_setup(
-        self, backend: OvPhysxBackend, device: str, entries: Sequence[DeformableStageEntry] | None = None
+        self, backend: OvBackend, device: str, entries: Sequence[DeformableStageEntry] | None = None
     ) -> None:
         """Defer renderer-only bindings until scene data is requested."""
         self._clear()
@@ -109,9 +109,7 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
         view = None if self.backend is None else self.backend.rigid_body_view
         return [] if view is None else view.prim_paths
 
-    def setup(
-        self, backend: OvPhysxBackend, device: str, entries: Sequence[DeformableStageEntry] | None = None
-    ) -> None:
+    def setup(self, backend: OvBackend, device: str, entries: Sequence[DeformableStageEntry] | None = None) -> None:
         """Bind the native body table and declared deformable geometry.
 
         Args:

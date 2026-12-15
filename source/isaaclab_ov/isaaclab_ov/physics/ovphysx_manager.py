@@ -35,12 +35,12 @@ from isaaclab.sim.schemas.schemas import _setup_omniphysics_deformable_body
 from isaaclab.sim.simulation_context import SimulationContext
 
 from isaaclab_ov._clone import CloneRecipe, clone_transforms_from_positions
+from isaaclab_ov.backend import OvBackend, OvBackendCfg
 from isaaclab_ov.cloner import OvPhysxReplicateContext
 from isaaclab_ov.cloner.replicate import _serialize_stage
-from isaaclab_ov.stage import OvstageBackendCfg
 
 from . import ovphysx_backend
-from .ovphysx_backend import OvPhysxBackend
+from .ovphysx_backend import OvPhysxBackend  # noqa: F401
 from .ovphysx_backend_cfg import OvPhysxBackendCfg
 from .ovphysx_scene_data import OvPhysxSceneDataBackend
 
@@ -77,8 +77,8 @@ def _set_scene_dynamics_device(scene_prim: Usd.Prim, device: str) -> None:
 logger = logging.getLogger(__name__)
 
 
-class OvPhysxManager(PhysicsManager):
-    """Manages an ovphysx-backed physics simulation lifecycle.
+class OvManager(PhysicsManager):
+    """Drives the simulation's :class:`~isaaclab_ov.backend.OvBackend` through the physics lifecycle.
 
     Unlike PhysxManager, this manager does not depend on a host Kit or
     Carbonite runtime, or on the Omniverse timeline. It drives the simulation
@@ -91,8 +91,10 @@ class OvPhysxManager(PhysicsManager):
         super().__init__(cfg)
         self._physics_consumers: weakref.WeakSet[Any] = weakref.WeakSet()
         self._cfg: OvPhysxCfg = cfg
-        self.backend: OvPhysxBackend | None = None
-        """Native resource borrowed from the context registry after warmup."""
+        self.backend: OvBackend | None = None
+        """The simulation's OV scene, borrowed from the context registry after warmup."""
+        self._shares_stage: bool = False
+        """Whether a renderer created the scene, so the registry keeps it when physics closes."""
         self._stage_usda: str | None = None
         self._warmup_done: bool = False
         self._requires_full_stage: bool = False
@@ -233,10 +235,10 @@ class OvPhysxManager(PhysicsManager):
         """
         if not soft:
             if not self._warmup_done:
-                if self.backend is not None and self.backend.stage is not None:
+                if self.backend is not None and self.backend.attached:
                     self.dispatch_event(PhysicsEvent.STOP, payload={})
                 self._warmup_and_load()
-            elif not self.backend.owns_scene:
+            elif self._shares_stage:
                 self._initialize_physics_consumers()
             self.dispatch_event(PhysicsEvent.PHYSICS_READY, payload={})
         self.kinematics_dirty = True
@@ -275,7 +277,11 @@ class OvPhysxManager(PhysicsManager):
             try:
                 if self.backend is not None:
                     try:
-                        sim.close_backend(self.backend)
+                        if self._shares_stage:
+                            # Renderers still borrow the stage; the registry closes it after them.
+                            self.backend.close_physics()
+                        else:
+                            sim.close_backend(self.backend)
                     except Exception:
                         # Keep the registry owner available for a retry after native teardown fails.
                         self._sim = sim
@@ -332,7 +338,7 @@ class OvPhysxManager(PhysicsManager):
             RuntimeError: If the OVPhysX simulation has not been initialized.
             ValueError: If gravity does not contain three finite values.
         """
-        if self._sim is None or self.get_physx_instance() is None or self.backend.stage is None:
+        if self._sim is None or self.get_physx_instance() is None or not self.backend.attached:
             raise RuntimeError("OvPhysxManager has not been initialized yet.")
 
         self.backend.set_gravity(gravity, physics_prim_path=self._sim.cfg.physics_prim_path)
@@ -362,7 +368,12 @@ class OvPhysxManager(PhysicsManager):
         if sim is None:
             raise RuntimeError("OvPhysxManager: SimulationContext is not set.")
         shared_scene = next(
-            (scene for scene in sim.get_backends(OvstageBackendCfg) if scene.cfg.scene_key is None), None
+            (
+                scene
+                for scene in sim.get_backends(OvBackendCfg)
+                if scene.cfg.scene_key is None and scene.cfg.physics is None
+            ),
+            None,
         )
         if shared_scene is not None and self._requires_full_stage:
             raise ValueError(
@@ -393,15 +404,17 @@ class OvPhysxManager(PhysicsManager):
         )
         self._stage_usda = stage_usda
 
-        self.backend = sim.get_or_create_backend(
-            OvPhysxBackendCfg(
-                device=self._device,
-                use_environment_ids=not full_stage,
-                cooked_collider_cache_dir=self._cfg.cooked_collider_cache_dir,
-                ovd_recording_capable=self._cfg.ovd_recording_capable,
-            ),
-            scene=shared_scene,
+        physics_cfg = OvPhysxBackendCfg(
+            device=self._device,
+            use_environment_ids=not full_stage,
+            cooked_collider_cache_dir=self._cfg.cooked_collider_cache_dir,
+            ovd_recording_capable=self._cfg.ovd_recording_capable,
         )
+        # A renderer that shares its stage created the scene during clone preparation; otherwise physics declares it.
+        self._shares_stage = shared_scene is not None
+        self.backend = shared_scene or sim.get_or_create_backend(OvBackendCfg(physics=physics_cfg))
+        if self.backend.physx is None:
+            self.backend.start_physics(physics_cfg)
         # The context already holds this manager's publication, so the backend publishes into it.
         self.backend.scene_data = self._scene_data_backend
         if not self._atexit_registered:
@@ -422,7 +435,7 @@ class OvPhysxManager(PhysicsManager):
         self.backend.warmup()
 
         self.dispatch_event(PhysicsEvent.MODEL_INIT, payload={})
-        if not self.backend.owns_scene:
+        if self._shares_stage:
             self._initialize_physics_consumers()
         if shared_scene is not None and shared_scene.render_copies_pending:
             # Acquire publication bindings while the stage still contains only originals.
@@ -525,3 +538,7 @@ class OvPhysxManager(PhysicsManager):
                 scene_prim.CreateAttribute("physxScene:gpuMaxNumPartitions", Sdf.ValueTypeNames.UInt).Set(
                     cfg.gpu_max_num_partitions
                 )
+
+
+OvPhysxManager = OvManager
+"""Former name of :class:`OvManager`."""

@@ -20,8 +20,8 @@ from isaaclab import cloner
 from isaaclab.sim.utils.queries import resolve_prim_path_mapping
 
 from isaaclab_ov._clone import CloneRecipe
+from isaaclab_ov.backend import OvBackend, OvBackendCfg
 from isaaclab_ov.renderers.ovrtx_renderer_cfg import OVRTXBackendCfg, OVRTXRendererCfg
-from isaaclab_ov.stage import OvstageBackend, OvstageBackendCfg
 from isaaclab_ov.stage import ovstage_replicate as ovstage_replicate
 
 from ..renderers.ovrtx_compat import requires_ovstage, validate_ovrtx_stage_route
@@ -192,7 +192,11 @@ class OvrtxReplicateContext(cloner.ReplicateContext):
             validate_ovrtx_stage_route(use_ovstage=use_ovstage, share_ovstage=share_ovstage)
             if share_ovstage and not with_ovphysx:
                 raise ValueError("Shared OVStage cloning requires OVPhysX.")
-        if share_ovstage and sim.backend_manager.backend is not None and sim.backend_manager.backend.owns_scene:
+        if (
+            share_ovstage
+            and sim.backend_manager.backend is not None
+            and sim.backend_manager.backend.cfg.physics is not None
+        ):
             raise RuntimeError("Configure OVRTX cameras before the first OVPhysX reset to share its OVStage.")
         if use_ovstage:
             if share_ovstage:
@@ -230,14 +234,16 @@ class OvstageReplicateContext(cloner.ReplicateContext):
             plan: Replication layout shared by every clone backend.
             asset_prototype_ids: Asset definitions routed to OVStage resources.
         """
-        _prepare_scene_copies(self._sim.stage, plan, asset_prototype_ids, self._sim.get_backends(OvstageBackendCfg))
+        # A scene that physics declared for itself clones natively through the OvPhysX route.
+        scenes = [scene for scene in self._sim.get_backends(OvBackendCfg) if scene.cfg.physics is None]
+        _prepare_scene_copies(self._sim.stage, plan, asset_prototype_ids, scenes)
 
 
 def _prepare_scene_copies(
     stage: Usd.Stage,
     plan: ClonePlan,
     asset_prototype_ids: tuple[int, ...],
-    backends: Sequence[OVRTXBackend | OvstageBackend],
+    backends: Sequence[OVRTXBackend | OvBackend],
 ) -> None:
     """Store prepared subtree copies on their owners; consumers never reinterpret the clone plan."""
     if not backends:

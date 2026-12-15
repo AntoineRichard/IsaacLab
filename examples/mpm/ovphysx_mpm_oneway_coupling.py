@@ -5,7 +5,7 @@
 
 """Roll an OvPhysX rigid ball through Newton implicit-MPM sand.
 
-The ball runs in a standalone :class:`~isaaclab_ov.physics.OvPhysxBackend` with its
+The ball runs in a standalone :class:`~isaaclab_ov.backend.OvBackend` with its
 own small USD stage. Every step its pose drives a kinematic sphere in the Isaac Lab
 scene, which Newton's MPM solver treats as a moving collider. The coupling is
 one-way: the sand never pushes back on the ball. A new ball rolls down a
@@ -31,7 +31,7 @@ from isaaclab_tasks.utils import resolve_presets
 from isaaclab_tasks.utils.presets import MultiBackendVisualizerCfg
 
 if TYPE_CHECKING:
-    from isaaclab_ov.physics import OvPhysxBackend
+    from isaaclab_ov.backend import OvBackend
 
     from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
     from isaaclab.sim import SimulationCfg, SimulationContext
@@ -179,7 +179,7 @@ def create_scene_cfg() -> InteractiveSceneCfg:
     return SandSceneCfg(num_envs=1, env_spacing=0.0)
 
 
-def run_simulator(sim: SimulationContext, scene: InteractiveScene, rigid: OvPhysxBackend) -> None:
+def run_simulator(sim: SimulationContext, scene: InteractiveScene, rigid: OvBackend) -> None:
     """Step OvPhysX, copy the ball pose into Newton, then step the sand."""
     from isaaclab_newton.physics import reset_mpm_solver_state
 
@@ -209,7 +209,8 @@ def main() -> None:
     """Launch the OvPhysX-to-MPM one-way coupling example."""
     sim_cfg = resolve_presets(create_sim_cfg(), overrides={"visualizer_cfgs.backend": args_cli.visualizer})
     with launch_simulation(sim_cfg, args_cli):
-        from isaaclab_ov.physics import OvPhysxBackend, OvPhysxBackendCfg
+        from isaaclab_ov.backend import OvBackend, OvBackendCfg
+        from isaaclab_ov.physics import OvPhysxBackendCfg
 
         import isaaclab.sim as sim_utils
         from isaaclab.scene import InteractiveScene
@@ -221,7 +222,7 @@ def main() -> None:
         sand = scene["sand"]
         particle_count = sand.num_instances * sand.particles_per_object
         logger.info(f"OvPhysX to MPM example ready. Spawned {particle_count} particles.")
-        rigid = OvPhysxBackend(OvPhysxBackendCfg(device=sim.device))
+        rigid = OvBackend(OvBackendCfg(physics=OvPhysxBackendCfg(device=sim.device)))
         try:
             run_simulator(sim, scene, rigid)
         finally:

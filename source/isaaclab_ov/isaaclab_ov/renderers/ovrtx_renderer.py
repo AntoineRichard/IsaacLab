@@ -68,6 +68,7 @@ from isaaclab.sim import PreviewSurfaceCfg, SimulationContext, create_new_stage,
 from isaaclab.utils.renderers import find_camera_capture_path, get_camera_capture_data
 from isaaclab.utils.warp import ProxyArray
 
+from isaaclab_ov.backend import OvBackendCfg
 from isaaclab_ov.cloner import ovrtx_replicate
 from isaaclab_ov.renderers.ovrtx_annotator_utils import (
     IdentifierMap,
@@ -99,7 +100,6 @@ from isaaclab_ov.renderers.ovrtx_usd import (
 )
 from isaaclab_ov.renderers.visual_materials import OVRTXVisualMaterialWriter
 from isaaclab_ov.stage import (
-    OvstageBackendCfg,
     export_stage_to_string,
     points_tensor_from_warp,
     xform_tensor_from_numpy,
@@ -119,8 +119,8 @@ if TYPE_CHECKING:
     from isaaclab.renderers.base_renderer import VisualMaterialBatch
     from isaaclab.sensors import LidarData
 
+    from isaaclab_ov.backend import OvBackend
     from isaaclab_ov.renderers.ovrtx_lidar_cfg import OVRTXLidarCfg
-    from isaaclab_ov.stage import OvstageBackend
 
 from isaaclab.renderers.camera_render_spec import CameraRenderSpec
 
@@ -732,7 +732,7 @@ class OVRTXRenderer(BaseRenderer):
 
         # Clone preparation resolves scene ownership before acquiring native resources.
         self._needs_transform_initialization = False
-        self.scene: OvstageBackend | OVRTXBackend | None = None
+        self.scene: OvBackend | OVRTXBackend | None = None
         self.backend: OVRTXBackend | None = None
         """Native engine borrowed from the simulation registry after clone preparation."""
         self._object_xform_binding: AttributeBinding[wp.array] | ovstage.Query | None = None
@@ -778,7 +778,7 @@ class OVRTXRenderer(BaseRenderer):
         scene = None
         if use_ovstage:
             scene = self._sim.get_or_create_backend(
-                OvstageBackendCfg(
+                OvBackendCfg(
                     scene_key=None if share_ovstage else backend_cfg,
                     populate_physics=share_ovstage,
                     defer_render_copies=share_ovstage,
