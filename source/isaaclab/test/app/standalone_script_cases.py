@@ -308,6 +308,10 @@ OVERRIDES = {
     "examples/demos/newton_viewer_block_and_tackle.py": ScriptOverride(
         fixed_physics_backend="newton_vbd", visualizers=(None, "newton")
     ),
+    "examples/demos/christmas_atelier.py": ScriptOverride(
+        fixed_physics_backend="newton_vbd",
+        visualizers=("newton_gl", "newton_rtx"),
+    ),
     "examples/newton_viewer_dominoes.py": ScriptOverride(
         fixed_physics_backend="newton_xpbd",
         visualizers=(None, "newton"),
